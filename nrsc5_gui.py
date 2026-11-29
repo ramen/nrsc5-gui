@@ -28,17 +28,41 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+
+import numpy as np
 from PIL import Image, ImageFont, ImageDraw
 import pyaudio
-
-import gi
-gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GObject, Gdk, GdkPixbuf, GLib
+from imgui_bundle import imgui, immapp, hello_imgui, icons_fontawesome_6
 
 import nrsc5
 
 
-class NRSC5GUI(object):
+def load_texture_from_pil(pil_img):
+    """Upload a PIL Image to a GPU texture (must be called on the GUI thread)."""
+    rgba = pil_img.convert("RGBA")
+    arr = np.ascontiguousarray(np.array(rgba, dtype=np.uint8))
+    return hello_imgui.create_texture_gpu_from_rgba_data(arr)
+
+
+def load_texture_from_file(path, resize=None):
+    """Load an image file into a GPU texture (must be called on the GUI thread)."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with Image.open(path) as img:
+            if resize is not None:
+                img = img.resize(resize, Image.Resampling.LANCZOS)
+            return load_texture_from_pil(img)
+    except Exception as exc:
+        logging.error("Failed to load image %s: %s", path, exc)
+        return None
+
+
+def pack_station_id(frequency, stream):
+    return int((frequency + 0.005) * 100) + int(stream)
+
+
+class NRSC5GUI:
     AUDIO_SAMPLE_RATE = 44100
     AUDIO_SAMPLES_PER_FRAME = 2048
     MAP_FILE = "map.png"
@@ -47,31 +71,49 @@ class NRSC5GUI(object):
     log_level = 20  # decrease to 10 to enable debug logs
 
     def __init__(self):
-        logging.basicConfig(level=self.log_level,
-                            format="%(asctime)s %(levelname)-5s %(filename)s:%(lineno)d: %(message)s",
-                            datefmt="%H:%M:%S")
+        logging.basicConfig(
+            level=self.log_level,
+            format="%(asctime)s %(levelname)-5s %(filename)s:%(lineno)d: %(message)s",
+            datefmt="%H:%M:%S",
+        )
 
-        GObject.threads_init()
-
-        self.get_controls()  # get controls and windows
-        self.init_stream_info()  # initilize stream info and clear status widgets
-
+        self.lock = threading.RLock()
         self.radio = None
         self.audio_queue = queue.Queue(maxsize=64)
-        self.audio_thread = threading.Thread(target=self.audio_worker)
+        self.audio_thread = threading.Thread(target=self.audio_worker, daemon=True)
         self.playing = False
-        self.status_timer = None
+
+        # Tuning & settings
+        self.frequency = 88.1
+        self.stream = 1
+        self.gain = 0.0
+        self.auto_gain = True
+        self.ppm_error = 0
+        self.rtl_device = 0
+
+        # Window geometry
+        self.main_window_pos = (40, 40)
+        self.main_window_size = (400, 620)
+        self.has_saved_window_pos = False
+
+        # Playback state
         self.image_changed = False
         self.xhdr_changed = False
         self.last_image = ""
         self.last_xhdr = ""
-        self.station_str = ""  # current station frequency (string)
+        self.station_str = ""
         self.stream_num = 0
         self.bookmarks = []
         self.station_logos = {}
         self.bookmarked = False
-        self.map_viewer = None
-        self.weather_maps = []  # list of current weathermaps sorted by time
+        self.selected_bookmark = None
+        self.editing_bookmark = None
+        self.edit_name_buf = ""
+        self.focus_edit_bookmark = False
+        self.active_tab = 0
+
+        # Map data
+        self.weather_maps = []
         self.traffic_map = Image.new("RGB", (600, 600), "white")
         self.map_tiles = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
         self.map_data = {
@@ -84,412 +126,290 @@ class NRSC5GUI(object):
                 "mode": 1,
                 "animate": False,
                 "scale": True,
-                "window_pos": (0, 0),
-                "window_size": (782, 632),
-                "animation_speed": 0.5
-            }
+                "window_pos": [678, 64],
+                "window_size": [782, 632],
+                "animation_speed": 0.5,
+            },
         }
 
-        # setup bookmarks listview
-        name_renderer = Gtk.CellRendererText()
-        name_renderer.set_property("editable", True)
-        name_renderer.connect("edited", self.on_bookmark_name_edited)
+        # Map viewer & dialog state
+        self.show_map_viewer = False
+        self.focus_map_viewer = False
+        self.open_about_modal = False
+        self.error_message = ""
+        self.open_error_modal = False
 
-        col_station = Gtk.TreeViewColumn("Station", Gtk.CellRendererText(), text=0)
-        col_name = Gtk.TreeViewColumn("Name", name_renderer, text=1)
+        # Texture & dirty flags (GUI thread only)
+        self.cover_texture = None
+        self.cover_texture_clear = False
+        self.pending_cover_path = ""
+        self.map_thumb_texture = None
+        self.map_thumb_dirty = True
+        self.viewer_texture = None
+        self.viewer_dirty = True
+        self.viewer_cache = {}
+        self.viewer_cache_scale = None
+        self.viewer_cache_weather_id = ""
+        self.map_index = 0
+        self.last_anim_time = time.monotonic()
 
-        col_station.set_resizable(True)
-        col_station.set_sort_column_id(2)
-        col_name.set_resizable(True)
-        col_name.set_sort_column_id(1)
+        self.icon_weather_texture = None
+        self.logo_texture = None
+        self.radar_key_texture = None
+        self.static_textures_loaded = False
 
-        self.lv_bookmarks.append_column(col_station)
-        self.lv_bookmarks.append_column(col_name)
+        self.aas_dir = None
+        self.map_dir = None
 
+        self.init_stream_info()
         self.load_settings()
         self.process_weather_maps()
-
         self.audio_thread.start()
 
-    def display_logo(self):
-        if self.station_str in self.station_logos:
-            # show station logo if it's cached
-            logo = os.path.join(self.aas_dir, self.station_logos[self.station_str][self.stream_num])
-            if os.path.isfile(logo):
-                self.stream_info["logo"] = self.station_logos[self.station_str][self.stream_num]
-                pixbuf = GdkPixbuf.Pixbuf.new_from_file(logo)
-                pixbuf = pixbuf.scale_simple(200, 200, GdkPixbuf.InterpType.HYPER)
-                self.img_cover.set_from_pixbuf(pixbuf)
-        else:
-            # add entry in database for the station if it doesn't exist
-            self.station_logos[self.station_str] = ["", "", "", ""]
-
-    def on_btn_play_clicked(self, _btn):
-        """start playback"""
-        if not self.playing:
-
-            # update all of the spin buttons to prevent the text from sticking
-            self.spin_freq.update()
-            self.spin_stream.update()
-            self.spin_gain.update()
-            self.spin_ppm.update()
-            self.spin_rtl.update()
-
-            # start the timer
-            self.status_timer = threading.Timer(1, self.check_status)
-            self.status_timer.start()
-
-            # disable the controls
-            self.spin_freq.set_sensitive(False)
-            self.spin_gain.set_sensitive(False)
-            self.spin_ppm.set_sensitive(False)
-            self.spin_rtl.set_sensitive(False)
-            self.btn_play.set_sensitive(False)
-            self.btn_stop.set_sensitive(True)
-            self.cb_auto_gain.set_sensitive(False)
-            self.playing = True
+    def init_stream_info(self):
+        with self.lock:
+            self.stream_info = {
+                "callsign": "",
+                "slogan": "",
+                "title": "",
+                "album": "",
+                "artist": "",
+                "cover": "",
+                "logo": "",
+                "bitrate": 0.0,
+                "mer": [0.0, 0.0],
+                "ber": [0.0, 0.0, 0.0, 0.0],
+                "gain": 0.0,
+            }
+            self.streams = [{}, {}, {}, {}]
+            self.traffic_port = -1
+            self.weather_port = -1
+            self.last_image = ""
             self.last_xhdr = ""
+            self.xhdr_changed = False
+            self.pending_cover_path = ""
+            self.cover_texture_clear = True
 
-            self.play()
+    def load_settings(self):
+        try:
+            with open("station_logos.json", mode="r") as file:
+                self.station_logos = json.load(file)
+        except (OSError, json.decoder.JSONDecodeError):
+            logging.warning("Unable to load station logo database")
 
-            self.station_str = str(self.spin_freq.get_value())
-            self.stream_num = int(self.spin_stream.get_value())-1
+        try:
+            with open("config.json", mode="r") as file:
+                config = json.load(file)
 
-            self.display_logo()
+                if "map_data" in config and isinstance(config["map_data"], dict):
+                    loaded_map = config["map_data"]
+                    viewer_cfg = loaded_map.get("viewer_config", {})
+                    self.map_data.update({k: v for k, v in loaded_map.items() if k != "viewer_config"})
+                    if isinstance(viewer_cfg, dict):
+                        self.map_data["viewer_config"].update(viewer_cfg)
 
-            # check if station is bookmarked
-            self.bookmarked = False
-            freq = int((self.spin_freq.get_value()+0.005)*100) + int(self.spin_stream.get_value())
-            for bookmark in self.bookmarks:
-                if bookmark[2] == freq:
-                    self.bookmarked = True
-                    break
+                if "width" in config and "height" in config:
+                    self.main_window_size = (max(320, int(config["width"])), max(400, int(config["height"])))
+                if "window_x" in config and "window_y" in config:
+                    self.main_window_pos = (int(config["window_x"]), int(config["window_y"]))
+                    self.has_saved_window_pos = True
 
-            self.btn_bookmark.set_sensitive(not self.bookmarked)
-            if self.notebook_main.get_current_page() != 3:
-                self.btn_delete.set_sensitive(self.bookmarked)
+                self.frequency = round(float(config.get("frequency", self.frequency)), 1)
+                self.stream = max(1, min(4, int(config.get("stream", self.stream))))
+                self.stream_num = self.stream - 1
+                self.gain = float(config.get("gain", self.gain))
+                self.auto_gain = bool(config.get("auto_gain", self.auto_gain))
+                self.ppm_error = int(config.get("ppm_error", self.ppm_error))
+                self.rtl_device = int(config.get("rtl", self.rtl_device))
+                self.bookmarks = list(config.get("bookmarks", []))
+        except (OSError, json.decoder.JSONDecodeError, ValueError, TypeError):
+            logging.warning("Unable to load config")
 
-    def on_btn_stop_clicked(self, _btn):
-        """stop playback"""
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        self.aas_dir = os.path.join(base_dir, "aas")
+        if not os.path.isdir(self.aas_dir):
+            try:
+                os.mkdir(self.aas_dir)
+            except OSError:
+                logging.error("Unable to create AAS directory")
+                self.aas_dir = None
+
+        self.map_dir = os.path.join(base_dir, "map")
+        if not os.path.isdir(self.map_dir):
+            try:
+                os.mkdir(self.map_dir)
+            except OSError:
+                logging.error("Unable to create map directory")
+                self.map_dir = None
+
+    def display_logo(self):
+        with self.lock:
+            logo_name = ""
+            if self.station_str in self.station_logos:
+                logo_name = self.station_logos[self.station_str][self.stream_num]
+            elif str(self.frequency) in self.station_logos:
+                logo_name = self.station_logos[str(self.frequency)][self.stream_num]
+            else:
+                self.station_logos[self.station_str] = ["", "", "", ""]
+
+            if logo_name and self.aas_dir is not None:
+                logo_path = os.path.join(self.aas_dir, logo_name)
+                if os.path.isfile(logo_path):
+                    self.stream_info["logo"] = logo_name
+                    self.pending_cover_path = logo_path
+                    self.last_image = logo_name
+                    return
+
+            self.pending_cover_path = ""
+            self.last_image = ""
+            self.cover_texture_clear = True
+
+    def update_bookmarked_state(self):
+        station_id = pack_station_id(self.frequency, self.stream)
+        self.bookmarked = any(b[2] == station_id for b in self.bookmarks)
+
+    def start_playback(self):
         if self.playing:
-            self.playing = False
+            return
 
-            # shutdown nrsc5
-            if self.radio:
+        self.playing = True
+        with self.lock:
+            self.last_xhdr = ""
+            self.station_str = f"{self.frequency:.1f}"
+            self.stream_num = int(self.stream) - 1
+
+        try:
+            self.play()
+        except Exception as exc:
+            logging.error("Playback failed: %s", exc)
+            if self.radio is not None:
+                try:
+                    self.radio.close()
+                except Exception:
+                    pass
+                self.radio = None
+            self.playing = False
+            self.error_message = str(exc)
+            self.open_error_modal = True
+            return
+
+        self.display_logo()
+        self.update_bookmarked_state()
+
+    def stop_playback(self):
+        if not self.playing:
+            return
+
+        self.playing = False
+        if self.radio:
+            try:
                 self.radio.stop()
                 self.radio.close()
-                self.radio = None
+            except Exception as exc:
+                logging.warning("Error stopping radio: %s", exc)
+            self.radio = None
 
-            # stop timer
-            self.status_timer.cancel()
-            self.status_timer = None
+        self.init_stream_info()
+        self.bookmarked = False
 
-            # enable controls
-            if not self.cb_auto_gain.get_active():
-                self.spin_gain.set_sensitive(True)
-            self.spin_freq.set_sensitive(True)
-            self.spin_ppm.set_sensitive(True)
-            self.spin_rtl.set_sensitive(True)
-            self.btn_play.set_sensitive(True)
-            self.btn_stop.set_sensitive(False)
-            self.btn_bookmark.set_sensitive(False)
-            self.cb_auto_gain.set_sensitive(True)
+    def play(self):
+        self.radio = nrsc5.NRSC5(lambda evt_type, evt: self.callback(evt_type, evt))
+        self.radio.open(int(self.rtl_device))
+        self.radio.set_auto_gain(self.auto_gain)
+        self.radio.set_freq_correction(int(self.ppm_error))
 
-            # clear stream info
-            self.init_stream_info()
+        if not self.auto_gain:
+            with self.lock:
+                self.stream_info["gain"] = float(self.gain)
+            self.radio.set_gain(float(self.gain))
 
-            self.btn_bookmark.set_sensitive(False)
-            if self.notebook_main.get_current_page() != 3:
-                self.btn_delete.set_sensitive(False)
+        self.radio.set_frequency(float(self.frequency) * 1e6)
+        self.radio.start()
 
-    def on_btn_bookmark_clicked(self, _btn):
-        # pack frequency and channel number into one int
-        freq = int((self.spin_freq.get_value()+0.005)*100) + int(self.spin_stream.get_value())
+    def on_stream_changed(self):
+        with self.lock:
+            self.last_xhdr = ""
+            self.xhdr_changed = False
+            self.stream_info["title"] = ""
+            self.stream_info["album"] = ""
+            self.stream_info["artist"] = ""
+            self.stream_info["cover"] = ""
+            self.stream_info["logo"] = ""
+            self.stream_info["bitrate"] = 0.0
+            self.stream_num = int(self.stream) - 1
+        if self.playing:
+            self.display_logo()
+            self.update_bookmarked_state()
 
-        # create bookmark
+    def add_bookmark(self):
+        station_id = pack_station_id(self.frequency, self.stream)
+        with self.lock:
+            callsign = self.stream_info["callsign"]
         bookmark = [
-            "{:4.1f}-{:1.0f}".format(self.spin_freq.get_value(), self.spin_stream.get_value()),
-            self.stream_info["callsign"],
-            freq
+            f"{self.frequency:4.1f}-{self.stream:1d}",
+            callsign,
+            station_id,
         ]
-        self.bookmarked = True
         self.bookmarks.append(bookmark)
-        self.ls_bookmarks.append(bookmark)
-        self.btn_bookmark.set_sensitive(False)
+        self.bookmarked = True
 
-        if self.notebook_main.get_current_page() != 3:
-            self.btn_delete.set_sensitive(True)
+    def delete_bookmark(self, station_id=None):
+        if station_id is None:
+            if self.active_tab != 3:
+                station_id = pack_station_id(self.frequency, self.stream)
+            else:
+                station_id = self.selected_bookmark
 
-    def on_btn_delete_clicked(self, _btn):
-        # select current station if not on bookmarks page
-        if self.notebook_main.get_current_page() != 3:
-            station = int((self.spin_freq.get_value()+0.005)*100) + int(self.spin_stream.get_value())
-            for i in range(len(self.ls_bookmarks)):
-                if self.ls_bookmarks[i][2] == station:
-                    self.lv_bookmarks.set_cursor(i)
-                    break
+        if station_id is None:
+            return
 
-        # get station of selected row
-        model, tree_iter = self.lv_bookmarks.get_selection().get_selected()
-        station = model.get_value(tree_iter, 2)
-
-        # remove row
-        model.remove(tree_iter)
-
-        # remove bookmark
-        for i in range(len(self.bookmarks)):
-            if self.bookmarks[i][2] == station:
+        for i, bm in enumerate(self.bookmarks):
+            if bm[2] == station_id:
                 self.bookmarks.pop(i)
                 break
 
-        if self.notebook_main.get_current_page() != 3 and self.playing:
-            self.btn_bookmark.set_sensitive(True)
-            self.bookmarked = False
-
-    def on_btn_about_activate(self, _btn):
-        """sets up and displays about dialog"""
-        if self.about_dialog:
-            self.about_dialog.present()
-            return
-
-        authors = [
-            "Cody Nybo <cmnybo@gmail.com>",
-            "Clayton Smith <argilo@gmail.com>",
-        ]
-
-        nrsc5_gui_license = """
-        NRSC5 GUI - A graphical interface for nrsc5
-        Copyright (C) 2017-2019  Cody Nybo & Clayton Smith
-
-        This program is free software: you can redistribute it and/or modify
-        it under the terms of the GNU General Public License as published by
-        the Free Software Foundation, either version 3 of the License, or
-        (at your option) any later version.
-
-        This program is distributed in the hope that it will be useful,
-        but WITHOUT ANY WARRANTY; without even the implied warranty of
-        MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-        GNU General Public License for more details.
-
-        You should have received a copy of the GNU General Public License
-        along with this program.  If not, see <https://www.gnu.org/licenses/>."""
-
-        about_dialog = Gtk.AboutDialog()
-        about_dialog.set_transient_for(self.main_window)
-        about_dialog.set_destroy_with_parent(True)
-        about_dialog.set_name("NRSC5 GUI")
-        about_dialog.set_version(self.VERSION)
-        about_dialog.set_copyright("Copyright © 2017-2019 Cody Nybo & Clayton Smith")
-        about_dialog.set_website("https://github.com/cmnybo/nrsc5-gui")
-        about_dialog.set_comments("A graphical interface for nrsc5.")
-        about_dialog.set_authors(authors)
-        about_dialog.set_license(nrsc5_gui_license)
-        about_dialog.set_logo(GdkPixbuf.Pixbuf.new_from_file("logo.png"))
-
-        # callbacks for destroying the dialog
-        def close(dialog, _response, editor):
-            editor.about_dialog = None
-            dialog.destroy()
-
-        def delete_event(_dialog, _event, editor):
-            editor.about_dialog = None
-            return True
-
-        about_dialog.connect("response", close, self)
-        about_dialog.connect("delete-event", delete_event, self)
-
-        self.about_dialog = about_dialog
-        about_dialog.show()
-
-    def on_spin_stream_value_changed(self, _spin):
-        self.last_xhdr = ""
-        self.stream_info["title"] = ""
-        self.stream_info["album"] = ""
-        self.stream_info["artist"] = ""
-        self.stream_info["cover"] = ""
-        self.stream_info["logo"] = ""
-        self.stream_info["bitrate"] = 0
-        self.stream_num = int(self.spin_stream.get_value())-1
-        if self.playing:
-            self.display_logo()
-
-    def on_cb_auto_gain_toggled(self, btn):
-        self.spin_gain.set_sensitive(not btn.get_active())
-        self.lbl_gain.set_visible(btn.get_active())
-
-    def on_lv_bookmarks_row_activated(self, treeview, path, _view_column):
-        if path:
-            # get station from bookmark row
-            tree_iter = treeview.get_model().get_iter(path[0])
-            station = treeview.get_model().get_value(tree_iter, 2)
-
-            # set frequency and stream
-            self.spin_freq.set_value(float(int(station/10)/10.0))
-            self.spin_stream.set_value(station % 10)
-
-            # stop playback if playing
-            if self.playing:
-                self.on_btn_stop_clicked(None)
-
-            # play bookmarked station
-            self.on_btn_play_clicked(None)
-
-    def on_lv_bookmarks_sel_changed(self, _tree_selection):
-        # enable delete button if bookmark is selected
-        _, pathlist = self.lv_bookmarks.get_selection().get_selected_rows()
-        self.btn_delete.set_sensitive(len(pathlist) != 0)
-
-    def on_bookmark_name_edited(self, _cell, path, text, _data=None):
-        # update name in listview
-        tree_iter = self.ls_bookmarks.get_iter(path)
-        self.ls_bookmarks.set(tree_iter, 1, text)
-
-        # update name in bookmarks array
-        for bookmark in self.bookmarks:
-            if bookmark[2] == self.ls_bookmarks[path][2]:
-                bookmark[1] = text
-                break
-
-    def on_notebook_main_switch_page(self, _notebook, _page, page_num):
-        # disable delete button if not on bookmarks page and station is not bookmarked
-        if page_num != 3 and (not self.bookmarked or not self.playing):
-            self.btn_delete.set_sensitive(False)
-        # enable delete button if not on bookmarks page and station is bookmarked
-        elif page_num != 3 and self.bookmarked:
-            self.btn_delete.set_sensitive(True)
-        # enable delete button if on bookmarks page and a bookmark is selected
-        else:
-            _, tree_iter = self.lv_bookmarks.get_selection().get_selected()
-            self.btn_delete.set_sensitive(tree_iter is not None)
-
-    def on_rad_map_toggled(self, btn):
-        if btn.get_active():
-            if btn == self.rad_map_traffic:
-                self.map_data["map_mode"] = 0
-                map_file = os.path.join("map", "traffic_map.png")
-                if os.path.isfile(map_file):
-                    map_img = Image.open(map_file).resize((200, 200), Image.LANCZOS)
-                    self.img_map.set_from_pixbuf(img_to_pixbuf(map_img))
-                else:
-                    self.img_map.set_from_stock(Gtk.STOCK_MISSING_IMAGE, Gtk.IconSize.LARGE_TOOLBAR)
-
-            elif btn == self.rad_map_weather:
-                self.map_data["map_mode"] = 1
-                if os.path.isfile(self.map_data["weather_now"]):
-                    map_img = Image.open(self.map_data["weather_now"]).resize((200, 200), Image.LANCZOS)
-                    self.img_map.set_from_pixbuf(img_to_pixbuf(map_img))
-                else:
-                    self.img_map.set_from_stock(Gtk.STOCK_MISSING_IMAGE, Gtk.IconSize.LARGE_TOOLBAR)
-
-    def on_btn_map_clicked(self, _btn):
-        """open map viewer window"""
-        if self.map_viewer is None:
-            self.map_viewer = NRSC5Map(self, self.map_viewer_callback, self.map_data)
-            self.map_viewer.map_window.show()
-
-    def map_viewer_callback(self):
-        """delete the map viewer"""
-        self.map_viewer = None
-
-    def play(self):
-        self.radio = nrsc5.NRSC5(lambda type, evt: self.callback(type, evt))
-        self.radio.open(int(self.spin_rtl.get_value()))
-        self.radio.set_auto_gain(self.cb_auto_gain.get_active())
-        self.radio.set_freq_correction(int(self.spin_ppm.get_value()))
-
-        # set gain if auto gain is not selected
-        if not self.cb_auto_gain.get_active():
-            self.stream_info["gain"] = self.spin_gain.get_value()
-            self.radio.set_gain(self.stream_info["gain"])
-
-        self.radio.set_frequency(self.spin_freq.get_value() * 1e6)
-        self.radio.start()
-
-    def check_status(self):
-        """update status information"""
-        def update():
-            Gdk.threads_enter()
-            try:
-                image_path = ""
-                image = ""
-                ber = [self.stream_info["ber"][i]*100 for i in range(4)]
-                self.txt_title.set_text(self.stream_info["title"])
-                self.txt_artist.set_text(self.stream_info["artist"])
-                self.txt_album.set_text(self.stream_info["album"])
-                self.lbl_bitrate.set_label("{:3.1f} kbps".format(self.stream_info["bitrate"]))
-                self.lbl_bitrate2.set_label("{:3.1f} kbps".format(self.stream_info["bitrate"]))
-                self.lbl_error.set_label("{:2.2f}% Error ".format(ber[1]))
-                self.lbl_callsign.set_label(" " + self.stream_info["callsign"])
-                self.lbl_name.set_label(self.stream_info["callsign"])
-                self.lbl_slogan.set_label(self.stream_info["slogan"])
-                self.lbl_slogan.set_tooltip_text(self.stream_info["slogan"])
-                self.lbl_mer_lower.set_label("{:1.2f} dB".format(self.stream_info["mer"][0]))
-                self.lbl_mer_upper.set_label("{:1.2f} dB".format(self.stream_info["mer"][1]))
-                self.lbl_ber_now.set_label("{:1.3f}% (Now)".format(ber[0]))
-                self.lbl_ber_avg.set_label("{:1.3f}% (Avg)".format(ber[1]))
-                self.lbl_ber_min.set_label("{:1.3f}% (Min)".format(ber[2]))
-                self.lbl_ber_max.set_label("{:1.3f}% (Max)".format(ber[3]))
-
-                if self.cb_auto_gain.get_active():
-                    self.spin_gain.set_value(self.stream_info["gain"])
-                    self.lbl_gain.set_label("{:2.1f}dB".format(self.stream_info["gain"]))
-
-                if self.last_xhdr == 0:
-                    image_path = os.path.join(self.aas_dir, self.stream_info["cover"])
-                    image = self.stream_info["cover"]
-                elif self.last_xhdr == 1:
-                    image_path = os.path.join(self.aas_dir, self.stream_info["logo"])
-                    image = self.stream_info["logo"]
-                    if not os.path.isfile(image_path):
-                        self.img_cover.clear()
-
-                # resize and display image if it changed and exists
-                if self.xhdr_changed and self.last_image != image and os.path.isfile(image_path):
-                    self.xhdr_changed = False
-                    self.last_image = image
-                    pixbuf = GdkPixbuf.Pixbuf.new_from_file(image_path)
-                    pixbuf = pixbuf.scale_simple(200, 200, GdkPixbuf.InterpType.HYPER)
-                    self.img_cover.set_from_pixbuf(pixbuf)
-                    logging.debug("Image changed")
-            finally:
-                Gdk.threads_leave()
+        if self.selected_bookmark == station_id:
+            self.selected_bookmark = None
+        if self.editing_bookmark == station_id:
+            self.editing_bookmark = None
 
         if self.playing:
-            GObject.idle_add(update)
-            self.status_timer = threading.Timer(1, self.check_status)
-            self.status_timer.start()
+            self.update_bookmarked_state()
+
+    def play_bookmark(self, station_id):
+        self.frequency = round(float(int(station_id / 10) / 10.0), 1)
+        self.stream = int(station_id % 10)
+        if self.playing:
+            self.stop_playback()
+        self.start_playback()
 
     def process_traffic_map(self, filename, data):
         regex = re.compile(r"^TMT_.*_([1-3])_([1-3])_(\d{8}_\d{4}).*$")
         match = regex.match(filename)
 
         if match:
-            tile_x = int(match.group(1))-1
-            tile_y = int(match.group(2))-1
+            tile_x = int(match.group(1)) - 1
+            tile_y = int(match.group(2)) - 1
             utc_time = datetime.strptime(match.group(3), "%Y%m%d_%H%M").replace(tzinfo=timezone.utc)
             timestamp = int(utc_time.timestamp())
 
-            # check if the tile has already been loaded
             if self.map_tiles[tile_x][tile_y] == timestamp:
-                return  # no need to recreate the map if it hasn't changed
+                return
 
             logging.debug("Got traffic map tile: %s, %s", tile_x, tile_y)
 
             self.map_tiles[tile_x][tile_y] = timestamp
-            self.traffic_map.paste(Image.open(io.BytesIO(data)), (tile_y*200, tile_x*200))
+            with Image.open(io.BytesIO(data)) as tile_img:
+                self.traffic_map.paste(tile_img, (tile_y * 200, tile_x * 200))
 
-            # check if all of the tiles are loaded
             if self.check_tiles(timestamp):
                 logging.debug("Got complete traffic map")
                 self.traffic_map.save(os.path.join("map", "traffic_map.png"))
-
-                # display on map page
-                if self.rad_map_traffic.get_active():
-                    img_map = self.traffic_map.resize((200, 200), Image.LANCZOS)
-                    self.img_map.set_from_pixbuf(img_to_pixbuf(img_map))
-
-                if self.map_viewer is not None:
-                    self.map_viewer.updated()
+                with self.lock:
+                    if self.map_data["map_mode"] == 0:
+                        self.map_thumb_dirty = True
+                    if self.map_data["viewer_config"]["mode"] == 0:
+                        self.viewer_dirty = True
 
     def process_weather_overlay(self, filename, data):
         regex = re.compile(r"^DWRO_(.*)_.*_(\d{8}_\d{4}).*$")
@@ -498,115 +418,129 @@ class NRSC5GUI(object):
         if match:
             utc_time = datetime.strptime(match.group(2), "%Y%m%d_%H%M").replace(tzinfo=timezone.utc)
             timestamp = int(utc_time.timestamp())
-            map_id = self.map_data["weather_id"]
+            with self.lock:
+                map_id = self.map_data["weather_id"]
+                weather_pos = list(self.map_data["weather_pos"])
+                prev_time = self.map_data["weather_time"]
 
             if match.group(1) != map_id:
                 logging.error("Received weather overlay with the wrong ID: %s", match.group(1))
                 return
 
-            if self.map_data["weather_time"] == timestamp:
-                return  # no need to recreate the map if it hasn't changed
+            if prev_time == timestamp:
+                return
 
             logging.debug("Got weather overlay")
 
-            self.map_data["weather_time"] = timestamp
-            weather_map_path = os.path.join("map", "weather_map_{}_{}.png".format(map_id, timestamp))
+            with self.lock:
+                self.map_data["weather_time"] = timestamp
+            weather_map_path = os.path.join("map", f"weather_map_{map_id}_{timestamp}.png")
 
-            # create weather map
             try:
                 map_path = os.path.join("map", "base_map_" + map_id + ".png")
                 if not os.path.isfile(map_path):
-                    self.make_base_map(self.map_data["weather_id"], self.map_data["weather_pos"])
+                    self.make_base_map(map_id, weather_pos)
 
-                img_map = Image.open(map_path).convert("RGBA")
-                timestamp_pos = (img_map.size[0]-235, img_map.size[1]-29)
+                with Image.open(map_path) as base_img:
+                    img_map = base_img.convert("RGBA")
+                timestamp_pos = (img_map.size[0] - 235, img_map.size[1] - 29)
                 img_ts = self.make_timestamp(utc_time.astimezone(), img_map.size, timestamp_pos)
-                img_radar = Image.open(io.BytesIO(data)).convert("RGBA")
-                img_radar = img_radar.resize(img_map.size, Image.LANCZOS)
+                with Image.open(io.BytesIO(data)) as radar_src:
+                    img_radar = radar_src.convert("RGBA").resize(img_map.size, Image.Resampling.LANCZOS)
                 img_map = Image.alpha_composite(img_map, img_radar)
                 img_map = Image.alpha_composite(img_map, img_ts)
                 img_map.save(weather_map_path)
-                self.map_data["weather_now"] = weather_map_path
 
-                # display on map page
-                if self.rad_map_weather.get_active():
-                    img_map = img_map.resize((200, 200), Image.LANCZOS)
-                    self.img_map.set_from_pixbuf(img_to_pixbuf(img_map))
-
-                self.process_weather_maps()  # get rid of old maps and add new ones to the list
-                if self.map_viewer is not None:
-                    self.map_viewer.updated()
-
+                with self.lock:
+                    self.map_data["weather_now"] = weather_map_path
+                self.process_weather_maps()
+                with self.lock:
+                    if self.map_data["map_mode"] == 1:
+                        self.map_thumb_dirty = True
+                    if self.map_data["viewer_config"]["mode"] == 1:
+                        self.viewer_dirty = True
+                        self.map_index = max(0, len(self.weather_maps) - 1)
             except OSError:
                 logging.error("Error creating weather map")
-                self.map_data["weather_time"] = 0
+                with self.lock:
+                    self.map_data["weather_time"] = 0
 
     def process_weather_info(self, data):
         weather_id = None
         weather_pos = None
 
-        for line in data.decode().split("\n"):
+        for line in data.decode(errors="replace").split("\n"):
             if "DWR_Area_ID=" in line:
-                regex = re.compile("^DWR_Area_ID=\"(.+)\"$")
+                regex = re.compile(r'^DWR_Area_ID="(.+)"$')
                 match = regex.match(line)
-                weather_id = match.group(1)
-
+                if match:
+                    weather_id = match.group(1)
             elif "Coordinates=" in line:
                 regex = re.compile(r"^Coordinates=.*\((.*),(.*)\).*\((.*),(.*)\).*$")
                 match = regex.match(line)
-                weather_pos = [float(match.group(i)) for i in range(1, 5)]
+                if match:
+                    weather_pos = [float(match.group(i)) for i in range(1, 5)]
 
         if weather_id is not None and weather_pos is not None:
-            if self.map_data["weather_id"] != weather_id or self.map_data["weather_pos"] != weather_pos:
-                logging.debug("Got position: (%n, %n) (%n, %n)", *weather_pos)
-                self.map_data["weather_id"] = weather_id
-                self.map_data["weather_pos"] = weather_pos
+            with self.lock:
+                changed = (
+                    self.map_data["weather_id"] != weather_id
+                    or self.map_data["weather_pos"] != weather_pos
+                )
+                if changed:
+                    logging.debug("Got position: (%s, %s) (%s, %s)", *weather_pos)
+                    self.map_data["weather_id"] = weather_id
+                    self.map_data["weather_pos"] = weather_pos
+                    self.weather_maps = []
 
+            if changed:
                 self.make_base_map(weather_id, weather_pos)
-                self.weather_maps = []
                 self.process_weather_maps()
 
     def process_weather_maps(self):
         number_of_maps = 0
-        regex = re.compile("^map.weather_map_([a-zA-Z0-9]+)_([0-9]+).png")
+        regex = re.compile(r"^weather_map_([a-zA-Z0-9]+)_([0-9]+)\.png$")
         now = time.time()
         files = glob.glob(os.path.join("map", "weather_map_") + "*.png")
         files.sort()
+
+        with self.lock:
+            current_id = self.map_data["weather_id"]
+
         for file in files:
-            match = regex.match(file)
+            match = regex.match(os.path.basename(file))
             if match:
                 map_id = match.group(1)
                 timestamp = int(match.group(2))
 
-                # remove weather maps older than 12 hours
-                if now - timestamp > 60*60*12:
+                if now - timestamp > 60 * 60 * 12:
                     try:
-                        if file in self.weather_maps:
-                            self.weather_maps.pop(self.weather_maps.index(file))
+                        with self.lock:
+                            if file in self.weather_maps:
+                                self.weather_maps.remove(file)
                         os.remove(file)
                         logging.debug("Deleted old weather map: %s", file)
                     except OSError:
                         logging.error("Failed to delete old weather map: %s", file)
-
-                # skip if not the correct location
-                elif map_id == self.map_data["weather_id"]:
-                    if file not in self.weather_maps:
-                        self.weather_maps.append(file)
+                elif map_id == current_id:
+                    with self.lock:
+                        if file not in self.weather_maps:
+                            self.weather_maps.append(file)
                     number_of_maps += 1
 
         logging.debug("Found %s weather maps", number_of_maps)
 
     @staticmethod
     def map_image_coordinates(lat_degrees, lon_degrees):
-        """convert latitude & longitude to x & y cooordinates in the map"""
+        """convert latitude & longitude to x & y coordinates in the map"""
         first_tile_x, first_tile_y = 35, 84
         zoom_level = 8
         tile_size = 256
 
         map_x = (1 + math.radians(lon_degrees) / math.pi) / 2
         map_y = (1 - math.asinh(math.tan(math.radians(lat_degrees))) / math.pi) / 2
-        tile_x = map_x * (2**zoom_level) - first_tile_x
-        tile_y = map_y * (2**zoom_level) - first_tile_y
+        tile_x = map_x * (2 ** zoom_level) - first_tile_x
+        tile_y = map_y * (2 ** zoom_level) - first_tile_y
         return int(round(tile_x * tile_size)), int(round(tile_y * tile_size))
 
     def make_base_map(self, map_id, pos):
@@ -617,16 +551,20 @@ class NRSC5GUI(object):
                 logging.debug("Creating new map: %s", map_path)
                 map_upper_left = self.map_image_coordinates(pos[0], pos[1])
                 map_lower_right = self.map_image_coordinates(pos[2], pos[3])
-                map_img = Image.open(self.MAP_FILE).crop(map_upper_left + map_lower_right)
-                map_img.save(map_path)
+                with Image.open(self.MAP_FILE) as full_map:
+                    map_img = full_map.crop(map_upper_left + map_lower_right)
+                    map_img.save(map_path)
                 logging.debug("Finished creating map")
         else:
             logging.error("Map file not found: %s", self.MAP_FILE)
-            map_img = Image.new("RGBA", (pos[2]-pos[1], pos[3]-pos[1]), "white")
+            ul = self.map_image_coordinates(pos[0], pos[1])
+            lr = self.map_image_coordinates(pos[2], pos[3])
+            w = max(1, abs(lr[0] - ul[0]))
+            h = max(1, abs(lr[1] - ul[1]))
+            map_img = Image.new("RGBA", (w, h), "white")
             map_img.save(map_path)
 
     def check_tiles(self, timestamp):
-        """check if all the tiles have been received"""
         for i in range(3):
             for j in range(3):
                 if self.map_tiles[i][j] != timestamp:
@@ -635,25 +573,26 @@ class NRSC5GUI(object):
 
     @staticmethod
     def make_timestamp(local_time, size, pos):
-        """create a timestamp image to overlay on the weathermap"""
         pos_x, pos_y = pos
         text = datetime.strftime(local_time, "%Y-%m-%d %H:%M")
         img_ts = Image.new("RGBA", size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(img_ts)
         font = ImageFont.truetype("DejaVuSansMono.ttf", 24)
-        draw.rectangle((pos_x, pos_y, pos_x+231, pos_y+25), outline="black", fill=(128, 128, 128, 96))
-        draw.text((pos_x+3, pos_y), text, fill="black", font=font)
+        draw.rectangle((pos_x, pos_y, pos_x + 231, pos_y + 25), outline="black", fill=(128, 128, 128, 96))
+        draw.text((pos_x + 3, pos_y), text, fill="black", font=font)
         return img_ts
 
     def audio_worker(self):
         audio = pyaudio.PyAudio()
         try:
             index = audio.get_default_output_device_info()["index"]
-            stream = audio.open(format=pyaudio.paInt16,
-                                channels=2,
-                                rate=self.AUDIO_SAMPLE_RATE,
-                                output_device_index=index,
-                                output=True)
+            stream = audio.open(
+                format=pyaudio.paInt16,
+                channels=2,
+                rate=self.AUDIO_SAMPLE_RATE,
+                output_device_index=index,
+                output=True,
+            )
         except OSError:
             logging.warning("No audio output device available")
             stream = None
@@ -661,6 +600,7 @@ class NRSC5GUI(object):
         while True:
             samples = self.audio_queue.get()
             if samples is None:
+                self.audio_queue.task_done()
                 break
             if stream:
                 stream.write(samples)
@@ -695,59 +635,74 @@ class NRSC5GUI(object):
 
     def callback(self, evt_type, evt):
         if evt_type == nrsc5.EventType.LOST_DEVICE:
-            pass  # TODO: update the GUI?
+            logging.warning("Lost RTL-SDR device")
         elif evt_type == nrsc5.EventType.SYNC:
-            self.stream_info["gain"] = self.radio.get_gain()
-            # TODO: update the GUI?
+            if self.radio:
+                gain = self.radio.get_gain()
+                with self.lock:
+                    self.stream_info["gain"] = gain
         elif evt_type == nrsc5.EventType.LOST_SYNC:
-            pass  # TODO: update the GUI?
+            pass
         elif evt_type == nrsc5.EventType.MER:
-            self.stream_info["mer"] = [evt.lower, evt.upper]
+            with self.lock:
+                self.stream_info["mer"] = [evt.lower, evt.upper]
         elif evt_type == nrsc5.EventType.BER:
-            self.update_ber(evt.cber)
+            with self.lock:
+                self.update_ber(evt.cber)
         elif evt_type == nrsc5.EventType.HDC:
-            if evt.program == self.stream_num:
-                self.update_bitrate(len(evt.data) * 8)
+            with self.lock:
+                if evt.program == self.stream_num:
+                    self.update_bitrate(len(evt.data) * 8)
         elif evt_type == nrsc5.EventType.AUDIO:
-            if evt.program == self.stream_num:
-                self.audio_queue.put(evt.data)
+            if self.playing and evt.program == self.stream_num:
+                try:
+                    self.audio_queue.put(evt.data, timeout=0.1)
+                except queue.Full:
+                    pass
         elif evt_type == nrsc5.EventType.ID3:
-            if evt.program == self.stream_num:
-                if evt.title:
-                    self.stream_info["title"] = evt.title
-                if evt.artist:
-                    self.stream_info["artist"] = evt.artist
-                if evt.album:
-                    self.stream_info["album"] = evt.album
-                if evt.xhdr:
-                    if evt.xhdr.param != self.last_xhdr:
+            with self.lock:
+                if evt.program == self.stream_num:
+                    if evt.title:
+                        self.stream_info["title"] = evt.title
+                    if evt.artist:
+                        self.stream_info["artist"] = evt.artist
+                    if evt.album:
+                        self.stream_info["album"] = evt.album
+                    if evt.xhdr and evt.xhdr.param != self.last_xhdr:
                         self.last_xhdr = evt.xhdr.param
                         self.xhdr_changed = True
                         logging.debug("XHDR changed: %s", evt.xhdr.param)
         elif evt_type == nrsc5.EventType.SIG:
-            for service in evt:
-                if service.type == nrsc5.ServiceType.AUDIO:
-                    for component in service.components:
-                        if component.type == nrsc5.ComponentType.DATA:
-                            if component.data.mime == nrsc5.MIMEType.PRIMARY_IMAGE:
-                                self.streams[service.number-1]["image"] = component.data.port
-                            elif component.data.mime == nrsc5.MIMEType.STATION_LOGO:
-                                self.streams[service.number-1]["logo"] = component.data.port
-                elif service.type == nrsc5.ServiceType.DATA:
-                    for component in service.components:
-                        if component.type == nrsc5.ComponentType.DATA:
-                            if component.data.mime == nrsc5.MIMEType.TTN_STM_TRAFFIC:
-                                self.traffic_port = component.data.port
-                            elif component.data.mime == nrsc5.MIMEType.TTN_STM_WEATHER:
-                                self.weather_port = component.data.port
+            with self.lock:
+                for service in evt:
+                    if service.type == nrsc5.ServiceType.AUDIO and 1 <= service.number <= len(self.streams):
+                        for component in service.components:
+                            if component.type == nrsc5.ComponentType.DATA:
+                                if component.data.mime == nrsc5.MIMEType.PRIMARY_IMAGE:
+                                    self.streams[service.number - 1]["image"] = component.data.port
+                                elif component.data.mime == nrsc5.MIMEType.STATION_LOGO:
+                                    self.streams[service.number - 1]["logo"] = component.data.port
+                    elif service.type == nrsc5.ServiceType.DATA:
+                        for component in service.components:
+                            if component.type == nrsc5.ComponentType.DATA:
+                                if component.data.mime == nrsc5.MIMEType.TTN_STM_TRAFFIC:
+                                    self.traffic_port = component.data.port
+                                elif component.data.mime == nrsc5.MIMEType.TTN_STM_WEATHER:
+                                    self.weather_port = component.data.port
         elif evt_type == nrsc5.EventType.LOT:
             logging.debug("LOT port=%s", evt.port)
 
+            with self.lock:
+                traffic_port = self.traffic_port
+                weather_port = self.weather_port
+                streams_snapshot = list(self.streams)
+                station_str = self.station_str
+                stream_num = self.stream_num
+
             if self.map_dir is not None:
-                if evt.port == self.traffic_port:
-                    if evt.name.startswith("TMT_"):
-                        self.process_traffic_map(evt.name, evt.data)
-                elif evt.port == self.weather_port:
+                if evt.port == traffic_port and evt.name.startswith("TMT_"):
+                    self.process_traffic_map(evt.name, evt.data)
+                elif evt.port == weather_port:
                     if evt.name.startswith("DWRO_"):
                         self.process_weather_overlay(evt.name, evt.data)
                     elif evt.name.startswith("DWRI_"):
@@ -755,221 +710,951 @@ class NRSC5GUI(object):
 
             if self.aas_dir is not None:
                 path = os.path.join(self.aas_dir, evt.name)
-                for i, stream in enumerate(self.streams):
+                for i, stream in enumerate(streams_snapshot):
                     if evt.port == stream.get("image"):
                         logging.debug("Got album cover: %s", evt.name)
                         with open(path, "wb") as file:
                             file.write(evt.data)
-                        if i == self.stream_num:
-                            self.stream_info["cover"] = evt.name
+                        with self.lock:
+                            if i == stream_num:
+                                self.stream_info["cover"] = evt.name
                     elif evt.port == stream.get("logo"):
                         logging.debug("Got station logo: %s", evt.name)
                         with open(path, "wb") as file:
                             file.write(evt.data)
-                        self.station_logos[self.station_str][i] = evt.name
-                        if i == self.stream_num:
-                            self.stream_info["logo"] = evt.name
-
+                        with self.lock:
+                            self.station_logos.setdefault(station_str, ["", "", "", ""])
+                            self.station_logos[station_str][i] = evt.name
+                            if i == stream_num:
+                                self.stream_info["logo"] = evt.name
         elif evt_type == nrsc5.EventType.SIS:
-            if evt.name:
-                self.stream_info["callsign"] = evt.name
-            if evt.slogan:
-                self.stream_info["slogan"] = evt.slogan
+            with self.lock:
+                if evt.name:
+                    self.stream_info["callsign"] = evt.name
+                if evt.slogan:
+                    self.stream_info["slogan"] = evt.slogan
 
-    def get_controls(self):
-        # setup gui
-        builder = Gtk.Builder()
-        builder.add_from_file("main_form.glade")
-        builder.connect_signals(self)
+    # ------------------------------------------------------------------
+    # Texture synchronization (GUI thread only)
+    # ------------------------------------------------------------------
 
-        # Windows
-        self.main_window = builder.get_object("main_window")
-        self.main_window.connect("delete-event", self.shutdown)
-        self.main_window.connect("destroy", Gtk.main_quit)
-        self.about_dialog = None
+    def ensure_static_textures(self):
+        if self.static_textures_loaded:
+            return
+        self.static_textures_loaded = True
+        self.icon_weather_texture = load_texture_from_file("weather.png")
+        self.logo_texture = load_texture_from_file("logo.png")
+        self.radar_key_texture = load_texture_from_file("radar_key.png")
 
-        # get controls
-        self.notebook_main = builder.get_object("notebook_main")
-        self.img_cover = builder.get_object("img_cover")
-        self.img_map = builder.get_object("img_map")
-        self.spin_freq = builder.get_object("spin_freq")
-        self.spin_stream = builder.get_object("spin_stream")
-        self.spin_gain = builder.get_object("spin_gain")
-        self.spin_ppm = builder.get_object("spin_ppm")
-        self.spin_rtl = builder.get_object("spin_rtl")
-        self.cb_auto_gain = builder.get_object("cb_auto_gain")
-        self.btn_play = builder.get_object("btn_play")
-        self.btn_stop = builder.get_object("btn_stop")
-        self.btn_bookmark = builder.get_object("btn_bookmark")
-        self.btn_delete = builder.get_object("btn_delete")
-        self.rad_map_traffic = builder.get_object("rad_map_traffic")
-        self.rad_map_weather = builder.get_object("rad_map_weather")
-        self.txt_title = builder.get_object("txt_title")
-        self.txt_artist = builder.get_object("txt_artist")
-        self.txt_album = builder.get_object("txt_album")
-        self.lbl_name = builder.get_object("lbl_name")
-        self.lbl_slogan = builder.get_object("lbl_slogan")
-        self.lbl_callsign = builder.get_object("lbl_callsign")
-        self.lbl_gain = builder.get_object("lbl_gain")
-        self.lbl_bitrate = builder.get_object("lbl_bitrate")
-        self.lbl_bitrate2 = builder.get_object("lbl_bitrate2")
-        self.lbl_error = builder.get_object("lbl_error")
-        self.lbl_mer_lower = builder.get_object("lbl_mer_lower")
-        self.lbl_mer_upper = builder.get_object("lbl_mer_upper")
-        self.lbl_ber_now = builder.get_object("lbl_ber_now")
-        self.lbl_ber_avg = builder.get_object("lbl_ber_avg")
-        self.lbl_ber_min = builder.get_object("lbl_ber_min")
-        self.lbl_ber_max = builder.get_object("lbl_ber_max")
-        self.lv_bookmarks = builder.get_object("lv_bookmarks")
-        self.ls_bookmarks = Gtk.ListStore(str, str, int)
+    def sync_dynamic_textures(self):
+        with self.lock:
+            pending_cover = self.pending_cover_path
+            self.pending_cover_path = ""
+            clear_cover = self.cover_texture_clear
+            self.cover_texture_clear = False
 
-        self.lv_bookmarks.set_model(self.ls_bookmarks)
-        self.lv_bookmarks.get_selection().connect("changed", self.on_lv_bookmarks_sel_changed)
+            if self.playing and self.xhdr_changed:
+                image_path = ""
+                image = ""
+                if self.last_xhdr == 0:
+                    image = self.stream_info["cover"]
+                    if image and self.aas_dir:
+                        image_path = os.path.join(self.aas_dir, image)
+                elif self.last_xhdr == 1:
+                    image = self.stream_info["logo"]
+                    if image and self.aas_dir:
+                        image_path = os.path.join(self.aas_dir, image)
+                    if not image_path or not os.path.isfile(image_path):
+                        clear_cover = True
 
-    def init_stream_info(self):
-        self.stream_info = {
-            "callsign": "",
-            "slogan": "",
-            "title": "",
-            "album": "",
-            "artist": "",
-            "cover": "",
-            "logo": "",
-            "bitrate": 0,
-            "mer": [0, 0],
-            "ber": [0, 0, 0, 0],
-            "gain": 0
-        }
+                if self.last_image != image and image_path and os.path.isfile(image_path):
+                    self.xhdr_changed = False
+                    self.last_image = image
+                    pending_cover = image_path
+                    clear_cover = False
+                    logging.debug("Image changed: %s", image)
 
-        self.streams = [{}, {}, {}, {}]
-        self.traffic_port = -1
-        self.weather_port = -1
+            map_thumb_dirty = self.map_thumb_dirty
+            self.map_thumb_dirty = False
+            map_mode = self.map_data["map_mode"]
+            weather_now = self.map_data["weather_now"]
 
-        # clear status info
-        self.lbl_callsign.set_label("")
-        self.lbl_bitrate.set_label("")
-        self.lbl_bitrate2.set_label("")
-        self.lbl_error.set_label("")
-        self.lbl_gain.set_label("")
-        self.txt_title.set_text("")
-        self.txt_artist.set_text("")
-        self.txt_album.set_text("")
-        self.img_cover.clear()
-        self.lbl_name.set_label("")
-        self.lbl_slogan.set_label("")
-        self.lbl_slogan.set_tooltip_text("")
-        self.lbl_mer_lower.set_label("")
-        self.lbl_mer_upper.set_label("")
-        self.lbl_ber_now.set_label("")
-        self.lbl_ber_avg.set_label("")
-        self.lbl_ber_min.set_label("")
-        self.lbl_ber_max.set_label("")
+            viewer_dirty = self.viewer_dirty
+            self.viewer_dirty = False
+            viewer_cfg = dict(self.map_data["viewer_config"])
+            weather_id = self.map_data["weather_id"]
+            weather_maps = list(self.weather_maps)
 
-    def load_settings(self):
-        try:
-            with open("station_logos.json", mode="r") as file:
-                self.station_logos = json.load(file)
-        except (OSError, json.decoder.JSONDecodeError):
-            logging.warning("Unable to load station logo database")
+        if clear_cover:
+            self.cover_texture = None
+        if pending_cover:
+            tex = load_texture_from_file(pending_cover)
+            if tex is not None:
+                self.cover_texture = tex
 
-        # load settings
-        try:
-            with open("config.json", mode="r") as file:
-                config = json.load(file)
+        if map_thumb_dirty:
+            if map_mode == 0:
+                self.map_thumb_texture = load_texture_from_file(os.path.join("map", "traffic_map.png"), (200, 200))
+            else:
+                self.map_thumb_texture = load_texture_from_file(weather_now, (200, 200))
 
-                if "map_data" in config:
-                    self.map_data = config["map_data"]
-                    if self.map_data["map_mode"] == 0:
-                        self.rad_map_traffic.set_active(True)
-                        self.rad_map_traffic.toggled()
-                    elif self.map_data["map_mode"] == 1:
-                        self.rad_map_weather.set_active(True)
-                        self.rad_map_weather.toggled()
+        # Invalidate radar frame cache if scale or station area changed
+        if self.viewer_cache_scale != viewer_cfg["scale"] or self.viewer_cache_weather_id != weather_id:
+            self.viewer_cache.clear()
+            self.viewer_cache_scale = viewer_cfg["scale"]
+            self.viewer_cache_weather_id = weather_id
+            viewer_dirty = True
 
-                if "width" and "height" in config:
-                    self.main_window.resize(config["width"], config["height"])
+        # Handle radar animation timing in Map Viewer
+        if self.show_map_viewer and viewer_cfg["mode"] == 1 and viewer_cfg["animate"] and weather_maps:
+            if self.map_index >= len(weather_maps):
+                self.map_index = 0
+                viewer_dirty = True
+            now = time.monotonic()
+            delay = 2.0 if self.map_index == len(weather_maps) - 1 else float(viewer_cfg["animation_speed"])
+            if now - self.last_anim_time >= delay:
+                self.last_anim_time = now
+                self.map_index = (self.map_index + 1) % len(weather_maps)
+                viewer_dirty = True
 
-                self.main_window.move(config["window_x"], config["window_y"])
-                self.spin_freq.set_value(config["frequency"])
-                self.spin_stream.set_value(config["stream"])
-                self.spin_gain.set_value(config["gain"])
-                self.cb_auto_gain.set_active(config["auto_gain"])
-                self.spin_ppm.set_value(config["ppm_error"])
-                self.spin_rtl.set_value(config["rtl"])
-                self.bookmarks = config["bookmarks"]
-                for bookmark in self.bookmarks:
-                    self.ls_bookmarks.append(bookmark)
-        except (OSError, json.decoder.JSONDecodeError, KeyError):
-            logging.warning("Unable to load config")
+        if viewer_dirty:
+            if viewer_cfg["mode"] == 0:
+                self.viewer_texture = load_texture_from_file(os.path.join("map", "traffic_map.png"))
+            else:
+                if viewer_cfg["animate"] and weather_maps:
+                    idx = max(0, min(self.map_index, len(weather_maps) - 1))
+                    filename = weather_maps[idx]
+                    resize = (600, 600) if viewer_cfg["scale"] else None
+                    cache_key = (filename, resize)
+                    tex = self.viewer_cache.get(cache_key)
+                    if tex is None:
+                        tex = load_texture_from_file(filename, resize)
+                        if tex is not None:
+                            if len(self.viewer_cache) >= 128:
+                                self.viewer_cache.clear()
+                            self.viewer_cache[cache_key] = tex
+                    if tex is not None:
+                        self.viewer_texture = tex
+                    else:
+                        with self.lock:
+                            self.map_data["viewer_config"]["animate"] = False
+                        self.map_index = 0
+                        self.viewer_texture = None
+                else:
+                    resize = (600, 600) if viewer_cfg["scale"] else None
+                    self.viewer_texture = load_texture_from_file(weather_now, resize)
 
-        # create aas directory
-        self.aas_dir = os.path.join(sys.path[0], "aas")
-        if not os.path.isdir(self.aas_dir):
-            try:
-                os.mkdir(self.aas_dir)
-            except OSError:
-                logging.error("Unable to create AAS directory")
-                self.aas_dir = None
+    # ------------------------------------------------------------------
+    # ImGui UI helpers
+    # ------------------------------------------------------------------
 
-        # create map directory
-        self.map_dir = os.path.join(sys.path[0], "map")
-        if not os.path.isdir(self.map_dir):
-            try:
-                os.mkdir(self.map_dir)
-            except OSError:
-                logging.error("Unable to create map directory")
-                self.map_dir = None
+    @staticmethod
+    def spin_float(label, value, step, step_fast, min_val, max_val, fmt, wrap=False, width=130.0):
+        imgui.set_next_item_width(width)
+        changed, new_val = imgui.input_float(label, float(value), step, step_fast, fmt)
+        result = value
+        committed = False
+        if changed:
+            if not imgui.is_item_active():
+                # Step button clicked
+                if wrap:
+                    if new_val < min_val - 1e-4:
+                        new_val = max_val
+                    elif new_val > max_val + 1e-4:
+                        new_val = min_val
+                new_val = max(min_val, min(max_val, new_val))
+                result = round(new_val, 2)
+                committed = True
+            else:
+                result = new_val
+        if imgui.is_item_deactivated_after_edit():
+            result = round(max(min_val, min(max_val, float(result))), 2)
+            committed = True
+        return committed, result
 
-    def shutdown(self, *_args):
-        # stop map viewer animation if it's running
-        if self.map_viewer is not None and self.map_viewer.animate_timer is not None:
-            self.map_viewer.animate_timer.cancel()
-            self.map_viewer.animate_stop = True
+    @staticmethod
+    def spin_int(label, value, step, step_fast, min_val, max_val, width=110.0):
+        imgui.set_next_item_width(width)
+        changed, new_val = imgui.input_int(label, int(value), step, step_fast)
+        result = int(value)
+        committed = False
+        if changed:
+            if not imgui.is_item_active():
+                result = max(min_val, min(max_val, int(new_val)))
+                committed = True
+            else:
+                result = int(new_val)
+        if imgui.is_item_deactivated_after_edit():
+            result = max(min_val, min(max_val, int(result)))
+            committed = True
+        return committed, result
 
-            while self.map_viewer.animate_busy:
-                logging.debug("Animation busy - stopping")
-                if self.map_viewer.animate_timer is not None:
-                    self.map_viewer.animate_timer.cancel()
-                time.sleep(0.25)
+    def can_delete_bookmark(self):
+        if self.active_tab != 3:
+            return bool(self.playing and self.bookmarked)
+        return self.selected_bookmark is not None
 
+    # ------------------------------------------------------------------
+    # Rendering
+    # ------------------------------------------------------------------
+
+    def render_toolbar(self):
+        btn_h = imgui.get_frame_height() + 6.0
+        btn_w = max(36.0, immapp.em_size(2.2))
+
+        imgui.begin_disabled(self.playing)
+        if imgui.button(f"{icons_fontawesome_6.ICON_FA_PLAY}##play", imgui.ImVec2(btn_w, btn_h)):
+            self.start_playback()
+        imgui.end_disabled()
+        if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+            imgui.set_tooltip("Play")
+
+        imgui.same_line()
+        imgui.begin_disabled(not self.playing)
+        if imgui.button(f"{icons_fontawesome_6.ICON_FA_STOP}##stop", imgui.ImVec2(btn_w, btn_h)):
+            self.stop_playback()
+        imgui.end_disabled()
+        if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+            imgui.set_tooltip("Stop")
+
+        imgui.same_line()
+        imgui.text_disabled("|")
+        imgui.same_line()
+
+        imgui.begin_disabled(not self.playing or self.bookmarked)
+        if imgui.button(f"{icons_fontawesome_6.ICON_FA_STAR}##bookmark", imgui.ImVec2(btn_w, btn_h)):
+            self.add_bookmark()
+        imgui.end_disabled()
+        if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+            imgui.set_tooltip("Bookmark Station")
+
+        imgui.same_line()
+        imgui.begin_disabled(not self.can_delete_bookmark())
+        if imgui.button(f"{icons_fontawesome_6.ICON_FA_TRASH}##delete_bm", imgui.ImVec2(btn_w, btn_h)):
+            self.delete_bookmark()
+        imgui.end_disabled()
+        if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+            imgui.set_tooltip("Delete Bookmark")
+
+        imgui.same_line()
+        imgui.text_disabled("|")
+        imgui.same_line()
+
+        if self.icon_weather_texture is not None:
+            icon_sz = max(16.0, btn_h - 8.0)
+            if imgui.image_button("##btn_map", imgui.ImTextureRef(self.icon_weather_texture.texture_id()), imgui.ImVec2(icon_sz, icon_sz)):
+                if not self.show_map_viewer:
+                    self.show_map_viewer = True
+                    self.viewer_dirty = True
+                    self.last_anim_time = time.monotonic()
+                else:
+                    self.focus_map_viewer = True
+        else:
+            if imgui.button(f"{icons_fontawesome_6.ICON_FA_MAP}##btn_map", imgui.ImVec2(btn_w, btn_h)):
+                if not self.show_map_viewer:
+                    self.show_map_viewer = True
+                    self.viewer_dirty = True
+                    self.last_anim_time = time.monotonic()
+                else:
+                    self.focus_map_viewer = True
+        if imgui.is_item_hovered():
+            imgui.set_tooltip("Weather and Traffic Map Viewer")
+
+        imgui.same_line()
+        if imgui.button(f"{icons_fontawesome_6.ICON_FA_CIRCLE_INFO}##about", imgui.ImVec2(btn_w, btn_h)):
+            self.open_about_modal = True
+        if imgui.is_item_hovered():
+            imgui.set_tooltip("About")
+
+        imgui.separator()
+
+    def render_tuning_bar(self):
+        imgui.align_text_to_frame_padding()
+        imgui.text("Frequency")
+        imgui.same_line()
+        imgui.begin_disabled(self.playing)
+        committed, val = self.spin_float("##freq", self.frequency, 0.2, 1.0, 88.1, 107.9, "%.1f", wrap=True, width=immapp.em_size(7.8))
+        self.frequency = round(val, 1) if committed else val
+        imgui.end_disabled()
+
+        imgui.same_line(spacing=immapp.em_size(1.0))
+        imgui.align_text_to_frame_padding()
+        imgui.text("Stream")
+        imgui.same_line()
+        committed_s, new_stream = self.spin_int("##stream", self.stream, 1, 1, 1, 4, width=immapp.em_size(6.2))
+        if committed_s and new_stream != self.stream:
+            self.stream = new_stream
+            self.on_stream_changed()
+        elif not committed_s:
+            self.stream = new_stream
+
+    def render_album_art_tab(self):
+        imgui.separator_text("Album Art")
+        avail = imgui.get_content_region_avail()
+        if self.cover_texture is not None:
+            side = max(120.0, min(avail.x - 16.0, avail.y - 16.0))
+            side = min(side, 320.0) if side > 240.0 else side
+            cur = imgui.get_cursor_pos()
+            offset_x = max(0.0, (avail.x - side) * 0.5)
+            offset_y = max(0.0, (avail.y - side) * 0.5)
+            imgui.set_cursor_pos(imgui.ImVec2(cur.x + offset_x, cur.y + offset_y))
+            imgui.image(imgui.ImTextureRef(self.cover_texture.texture_id()), imgui.ImVec2(side, side))
+        else:
+            msg = "No Album Art"
+            sz = imgui.calc_text_size(msg)
+            cur = imgui.get_cursor_pos()
+            imgui.set_cursor_pos(imgui.ImVec2(cur.x + max(0.0, (avail.x - sz.x) * 0.5), cur.y + max(0.0, (avail.y - sz.y) * 0.5)))
+            imgui.text_disabled(msg)
+
+    def render_info_tab(self, info):
+        imgui.separator_text("Station Info")
+        ber = [info["ber"][i] * 100.0 for i in range(4)]
+
+        if imgui.begin_table("station_info_tbl", 3, imgui.TableFlags_.sizing_stretch_prop):
+            imgui.table_setup_column("Label", imgui.TableColumnFlags_.width_fixed, immapp.em_size(5.5))
+            imgui.table_setup_column("Val1", imgui.TableColumnFlags_.width_stretch)
+            imgui.table_setup_column("Val2", imgui.TableColumnFlags_.width_stretch)
+
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.text("Name:")
+            imgui.table_next_column()
+            imgui.text(info["callsign"])
+
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.text("Slogan:")
+            imgui.table_next_column()
+            slogan = info["slogan"]
+            avail_w = imgui.get_content_region_avail().x + imgui.get_column_width(2)
+            if slogan:
+                text_sz = imgui.calc_text_size(slogan)
+                if text_sz.x > avail_w and avail_w > 20:
+                    # Truncate cleanly with ellipsis
+                    clipped = slogan
+                    while len(clipped) > 1 and imgui.calc_text_size(clipped + "...").x > avail_w:
+                        clipped = clipped[:-1]
+                    imgui.text(clipped + "...")
+                else:
+                    imgui.text(slogan)
+                if imgui.is_item_hovered():
+                    imgui.set_tooltip(slogan)
+
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.text("Bit Rate:")
+            imgui.table_next_column()
+            imgui.text(f"{info['bitrate']:3.1f} kbps" if self.playing else "")
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Audio Bit Rate")
+
+            imgui.end_table()
+
+        imgui.spacing()
+        imgui.separator()
+        imgui.spacing()
+
+        if imgui.begin_table("signal_info_tbl", 3, imgui.TableFlags_.sizing_stretch_same):
+            imgui.table_setup_column("Label", imgui.TableColumnFlags_.width_fixed, immapp.em_size(5.5))
+            imgui.table_setup_column("Col1", imgui.TableColumnFlags_.width_stretch)
+            imgui.table_setup_column("Col2", imgui.TableColumnFlags_.width_stretch)
+
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.text("MER:")
+            imgui.table_next_column()
+            imgui.text(f"{info['mer'][0]:1.2f} dB" if self.playing else "")
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Modulation Error Ratio (Lower)")
+            imgui.table_next_column()
+            imgui.text(f"{info['mer'][1]:1.2f} dB" if self.playing else "")
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Modulation Error Ratio (Upper)")
+
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.text("BER:")
+            imgui.table_next_column()
+            imgui.text(f"{ber[0]:1.3f}% (Now)" if self.playing else "")
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Bit Error Rate")
+            imgui.table_next_column()
+            imgui.text(f"{ber[1]:1.3f}% (Avg)" if self.playing else "")
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Bit Error Rate (Average)")
+
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.text("")
+            imgui.table_next_column()
+            imgui.text(f"{ber[2]:1.3f}% (Min)" if self.playing else "")
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Bit Error Rate (Minimum)")
+            imgui.table_next_column()
+            imgui.text(f"{ber[3]:1.3f}% (Max)" if self.playing else "")
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Bit Error Rate (Maximum)")
+
+            imgui.end_table()
+
+    def render_settings_tab(self, info):
+        imgui.separator_text("Settings")
+
+        if imgui.begin_table("settings_tbl", 3, imgui.TableFlags_.sizing_fixed_fit):
+            imgui.table_setup_column("Label", imgui.TableColumnFlags_.width_fixed, immapp.em_size(6.0))
+            imgui.table_setup_column("Input", imgui.TableColumnFlags_.width_fixed, immapp.em_size(8.0))
+            imgui.table_setup_column("Extra", imgui.TableColumnFlags_.width_stretch)
+
+            # Gain
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.align_text_to_frame_padding()
+            imgui.text("Gain")
+            imgui.table_next_column()
+            display_gain = info["gain"] if (self.playing and self.auto_gain) else self.gain
+            imgui.begin_disabled(self.playing or self.auto_gain)
+            _, new_gain = self.spin_float("##gain", display_gain, 0.1, 1.0, 0.0, 49.6, "%.1f", width=immapp.em_size(7.5))
+            if not (self.playing or self.auto_gain):
+                self.gain = new_gain
+            imgui.end_disabled()
+            if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+                imgui.set_tooltip("RF Gain (dBm)")
+
+            imgui.table_next_column()
+            imgui.begin_disabled(self.playing)
+            _, self.auto_gain = imgui.checkbox("Auto", self.auto_gain)
+            imgui.end_disabled()
+            if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+                imgui.set_tooltip("Automatic Gain")
+
+            # PPM Error
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.align_text_to_frame_padding()
+            imgui.text("PPM Error")
+            imgui.table_next_column()
+            imgui.begin_disabled(self.playing)
+            _, self.ppm_error = self.spin_int("##ppm", self.ppm_error, 1, 10, -1000, 1000, width=immapp.em_size(7.5))
+            imgui.end_disabled()
+            if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+                imgui.set_tooltip("Crystal Error Correction (PPM)")
+            imgui.table_next_column()
+            imgui.align_text_to_frame_padding()
+            imgui.text("PPM")
+
+            # RTL Device
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.align_text_to_frame_padding()
+            imgui.text("RTL Device")
+            imgui.table_next_column()
+            imgui.begin_disabled(self.playing)
+            _, self.rtl_device = self.spin_int("##rtl", self.rtl_device, 1, 16, 0, 255, width=immapp.em_size(7.5))
+            imgui.end_disabled()
+            if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+                imgui.set_tooltip("RTL-SDR Device Number (Default = 0)")
+
+            imgui.end_table()
+
+    def render_bookmarks_tab(self):
+        table_flags = (
+            imgui.TableFlags_.sortable
+            | imgui.TableFlags_.row_bg
+            | imgui.TableFlags_.borders_inner_v
+            | imgui.TableFlags_.borders_outer
+            | imgui.TableFlags_.scroll_y
+            | imgui.TableFlags_.resizable
+        )
+        if imgui.begin_table("bookmarks_table", 2, table_flags):
+            imgui.table_setup_scroll_freeze(0, 1)
+            imgui.table_setup_column("Station", imgui.TableColumnFlags_.default_sort | imgui.TableColumnFlags_.width_fixed, immapp.em_size(5.5))
+            imgui.table_setup_column("Name", imgui.TableColumnFlags_.width_stretch)
+            imgui.table_headers_row()
+
+            sort_specs = imgui.table_get_sort_specs()
+            if sort_specs and sort_specs.specs_dirty:
+                if sort_specs.specs_count > 0:
+                    spec = sort_specs.get_specs(0)
+                    reverse = spec.sort_direction == imgui.SortDirection.descending
+                    if spec.column_index == 0:
+                        self.bookmarks.sort(key=lambda b: b[2], reverse=reverse)
+                    elif spec.column_index == 1:
+                        self.bookmarks.sort(key=lambda b: b[1].lower(), reverse=reverse)
+                sort_specs.specs_dirty = False
+
+            to_play = None
+            to_delete = None
+
+            for bm in self.bookmarks:
+                station_str, name, station_id = bm[0], bm[1], bm[2]
+                is_selected = self.selected_bookmark == station_id
+                is_editing = self.editing_bookmark == station_id
+
+                imgui.table_next_row()
+                imgui.table_next_column()
+                sel_flags = (
+                    imgui.SelectableFlags_.span_all_columns
+                    | imgui.SelectableFlags_.allow_double_click
+                    | imgui.SelectableFlags_.allow_overlap
+                )
+                clicked, _ = imgui.selectable(f"{station_str}##bm_{station_id}", is_selected, sel_flags)
+                if clicked:
+                    self.selected_bookmark = station_id
+                    if imgui.is_mouse_double_clicked(0) and not is_editing:
+                        to_play = station_id
+
+                if imgui.begin_popup_context_item(f"bm_ctx_{station_id}"):
+                    self.selected_bookmark = station_id
+                    if imgui.menu_item_simple("Play"):
+                        to_play = station_id
+                    if imgui.menu_item_simple("Rename"):
+                        self.editing_bookmark = station_id
+                        self.edit_name_buf = name
+                        self.focus_edit_bookmark = True
+                    if imgui.menu_item_simple("Delete"):
+                        to_delete = station_id
+                    imgui.end_popup()
+
+                imgui.table_next_column()
+                if is_editing:
+                    if self.focus_edit_bookmark:
+                        imgui.set_keyboard_focus_here()
+                        self.focus_edit_bookmark = False
+                    imgui.set_next_item_width(-1.0)
+                    submitted, self.edit_name_buf = imgui.input_text(
+                        f"##edit_bm_{station_id}",
+                        self.edit_name_buf,
+                        imgui.InputTextFlags_.enter_returns_true | imgui.InputTextFlags_.auto_select_all,
+                    )
+                    if imgui.is_key_pressed(imgui.Key.escape):
+                        self.editing_bookmark = None
+                    elif submitted or imgui.is_item_deactivated_after_edit():
+                        bm[1] = self.edit_name_buf
+                        self.editing_bookmark = None
+                else:
+                    imgui.text(name)
+
+            if (
+                self.selected_bookmark is not None
+                and self.editing_bookmark is None
+                and imgui.is_window_focused(imgui.FocusedFlags_.root_and_child_windows)
+                and imgui.is_key_pressed(imgui.Key.f2)
+            ):
+                for bm in self.bookmarks:
+                    if bm[2] == self.selected_bookmark:
+                        self.editing_bookmark = bm[2]
+                        self.edit_name_buf = bm[1]
+                        self.focus_edit_bookmark = True
+                        break
+
+            imgui.end_table()
+
+            if to_delete is not None:
+                self.delete_bookmark(to_delete)
+            if to_play is not None:
+                self.play_bookmark(to_play)
+
+    def render_maps_tab(self):
+        imgui.separator_text("Traffic & Weather Maps")
+        with self.lock:
+            map_mode = self.map_data["map_mode"]
+
+        avail = imgui.get_content_region_avail()
+        radio_h = imgui.get_frame_height_with_spacing() + 6.0
+        img_avail_h = max(120.0, avail.y - radio_h)
+        side = min(200.0, avail.x - 12.0, img_avail_h - 8.0)
+        side = max(120.0, side)
+
+        cur = imgui.get_cursor_pos()
+        offset_x = max(0.0, (avail.x - side) * 0.5)
+        offset_y = max(0.0, (img_avail_h - side) * 0.5)
+        imgui.set_cursor_pos(imgui.ImVec2(cur.x + offset_x, cur.y + offset_y))
+
+        if self.map_thumb_texture is not None:
+            imgui.image(imgui.ImTextureRef(self.map_thumb_texture.texture_id()), imgui.ImVec2(side, side))
+        else:
+            imgui.begin_child("missing_thumb", imgui.ImVec2(side, side), imgui.ChildFlags_.borders)
+            msg = "No Map Image"
+            sz = imgui.calc_text_size(msg)
+            imgui.set_cursor_pos(imgui.ImVec2((side - sz.x) * 0.5, (side - sz.y) * 0.5))
+            imgui.text_disabled(msg)
+            imgui.end_child()
+
+        imgui.set_cursor_pos(imgui.ImVec2(cur.x, cur.y + img_avail_h))
+        row_w = immapp.em_size(15.5)
+        imgui.set_cursor_pos_x(cur.x + max(0.0, (avail.x - row_w) * 0.5))
+        if imgui.radio_button("Traffic Map", map_mode == 0):
+            with self.lock:
+                self.map_data["map_mode"] = 0
+                self.map_thumb_dirty = True
+        imgui.same_line(spacing=16.0)
+        if imgui.radio_button("Weather Radar", map_mode == 1):
+            with self.lock:
+                self.map_data["map_mode"] = 1
+                self.map_thumb_dirty = True
+
+    def render_track_info(self, info):
+        imgui.separator_text("Track Info")
+        if imgui.begin_table("track_info_tbl", 2, imgui.TableFlags_.sizing_fixed_fit):
+            imgui.table_setup_column("Label", imgui.TableColumnFlags_.width_fixed, immapp.em_size(3.8))
+            imgui.table_setup_column("Field", imgui.TableColumnFlags_.width_stretch)
+
+            for lbl, key in (("Title", "title"), ("Artist", "artist"), ("Album", "album")):
+                imgui.table_next_row()
+                imgui.table_next_column()
+                imgui.align_text_to_frame_padding()
+                imgui.text(lbl)
+                imgui.table_next_column()
+                imgui.set_next_item_width(-1.0)
+                imgui.input_text(f"##track_{key}", info[key], imgui.InputTextFlags_.read_only)
+
+            imgui.end_table()
+
+    def render_status_bar(self, info):
+        imgui.separator()
+        ber_avg = info["ber"][1] * 100.0
+        if imgui.begin_table("statusbar_tbl", 4, imgui.TableFlags_.sizing_stretch_prop):
+            imgui.table_setup_column("Callsign", imgui.TableColumnFlags_.width_stretch)
+            imgui.table_setup_column("Bitrate", imgui.TableColumnFlags_.width_stretch)
+            imgui.table_setup_column("Gain", imgui.TableColumnFlags_.width_stretch)
+            imgui.table_setup_column("Error", imgui.TableColumnFlags_.width_stretch)
+
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.text(info["callsign"] if self.playing else "")
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Station Callsign")
+
+            imgui.table_next_column()
+            imgui.text(f"{info['bitrate']:3.1f} kbps" if self.playing else "")
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Current Bitrate")
+
+            imgui.table_next_column()
+            if self.playing and self.auto_gain:
+                imgui.text(f"{info['gain']:2.1f}dB")
+                if imgui.is_item_hovered():
+                    imgui.set_tooltip("Automatic Gain")
+
+            imgui.table_next_column()
+            if self.playing:
+                err_txt = f"{ber_avg:2.2f}% Error"
+                col_w = imgui.get_content_region_avail().x
+                txt_w = imgui.calc_text_size(err_txt).x
+                if col_w > txt_w:
+                    imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + col_w - txt_w)
+                imgui.text(err_txt)
+                if imgui.is_item_hovered():
+                    imgui.set_tooltip("Average Error Rate")
+
+            imgui.end_table()
+
+    def render_map_viewer(self):
+        if not self.show_map_viewer:
+            return
+
+        with self.lock:
+            viewer_cfg = self.map_data["viewer_config"]
+            pos = viewer_cfg["window_pos"]
+            size = viewer_cfg["window_size"]
+
+        imgui.set_next_window_pos(imgui.ImVec2(float(pos[0]), float(pos[1])), imgui.Cond_.appearing)
+        imgui.set_next_window_size(imgui.ImVec2(float(size[0]), float(size[1])), imgui.Cond_.appearing)
+        if self.focus_map_viewer:
+            imgui.set_next_window_focus()
+            self.focus_map_viewer = False
+
+        expanded, still_open = imgui.begin("Map Viewer", True)
+        if expanded:
+            cur_pos = imgui.get_window_pos()
+            cur_size = imgui.get_window_size()
+            with self.lock:
+                self.map_data["viewer_config"]["window_pos"] = [int(cur_pos.x), int(cur_pos.y)]
+                self.map_data["viewer_config"]["window_size"] = [int(cur_size.x), int(cur_size.y)]
+
+            settings_w = immapp.em_size(13.5)
+            avail = imgui.get_content_region_avail()
+            map_w = max(200.0, avail.x - settings_w - imgui.get_style().item_spacing.x)
+
+            # Left: Map Image pane
+            imgui.begin_child("map_viewer_pane", imgui.ImVec2(map_w, 0.0), imgui.ChildFlags_.borders, imgui.WindowFlags_.horizontal_scrollbar)
+            if self.viewer_texture is not None:
+                tex_w = float(self.viewer_texture.width)
+                tex_h = float(self.viewer_texture.height)
+                child_avail = imgui.get_content_region_avail()
+                if child_avail.x > tex_w:
+                    imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + (child_avail.x - tex_w) * 0.5)
+                if child_avail.y > tex_h:
+                    imgui.set_cursor_pos_y(imgui.get_cursor_pos_y() + (child_avail.y - tex_h) * 0.5)
+                imgui.image(imgui.ImTextureRef(self.viewer_texture.texture_id()), imgui.ImVec2(tex_w, tex_h))
+            else:
+                msg = "No map image available"
+                sz = imgui.calc_text_size(msg)
+                child_avail = imgui.get_content_region_avail()
+                imgui.set_cursor_pos(imgui.ImVec2(max(0.0, (child_avail.x - sz.x) * 0.5), max(0.0, (child_avail.y - sz.y) * 0.5)))
+                imgui.text_disabled(msg)
+            imgui.end_child()
+
+            imgui.same_line()
+
+            # Right: Settings pane
+            imgui.begin_child("map_settings_pane", imgui.ImVec2(settings_w, 0.0), imgui.ChildFlags_.borders)
+            imgui.separator_text("Settings")
+
+            with self.lock:
+                mode = self.map_data["viewer_config"]["mode"]
+                scale = self.map_data["viewer_config"]["scale"]
+                animate = self.map_data["viewer_config"]["animate"]
+                speed = self.map_data["viewer_config"]["animation_speed"]
+
+            if imgui.radio_button("Weather Radar", mode == 1):
+                with self.lock:
+                    self.map_data["viewer_config"]["mode"] = 1
+                    self.viewer_dirty = True
+                    self.last_anim_time = time.monotonic()
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Display Weather Radar")
+
+            if imgui.radio_button("Traffic Map", mode == 0):
+                with self.lock:
+                    self.map_data["viewer_config"]["mode"] = 0
+                    self.viewer_dirty = True
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Display Traffic Map")
+
+            changed_scale, new_scale = imgui.checkbox("Scale Radar", scale)
+            if changed_scale:
+                with self.lock:
+                    self.map_data["viewer_config"]["scale"] = new_scale
+                    self.viewer_dirty = True
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Scale radar to 600x600 px")
+
+            changed_anim, new_anim = imgui.checkbox("Animate Radar", animate)
+            if changed_anim:
+                with self.lock:
+                    self.map_data["viewer_config"]["animate"] = new_anim
+                    if not new_anim:
+                        self.map_index = max(0, len(self.weather_maps) - 1)
+                    else:
+                        self.last_anim_time = time.monotonic()
+                    self.viewer_dirty = True
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Play the animated radar")
+
+            imgui.separator()
+            imgui.text("Animation Speed")
+            committed_spd, new_spd = self.spin_float("##anim_speed", speed, 0.05, 0.25, 0.10, 2.00, "%.2f", width=immapp.em_size(9.5))
+            if committed_spd:
+                with self.lock:
+                    self.map_data["viewer_config"]["animation_speed"] = new_spd
+            elif new_spd != speed:
+                with self.lock:
+                    self.map_data["viewer_config"]["animation_speed"] = new_spd
+            if imgui.is_item_hovered():
+                imgui.set_tooltip("Time between frames (seconds)")
+
+            if mode == 1 and self.radar_key_texture is not None:
+                key_w = float(self.radar_key_texture.width)
+                key_h = float(self.radar_key_texture.height)
+                avail_s = imgui.get_content_region_avail()
+                if key_w > avail_s.x and avail_s.x > 10:
+                    ratio = avail_s.x / key_w
+                    key_w *= ratio
+                    key_h *= ratio
+                if avail_s.y > key_h + 8.0:
+                    imgui.set_cursor_pos_y(imgui.get_cursor_pos_y() + avail_s.y - key_h)
+                imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(0.0, (avail_s.x - key_w) * 0.5))
+                imgui.image(imgui.ImTextureRef(self.radar_key_texture.texture_id()), imgui.ImVec2(key_w, key_h))
+
+            imgui.end_child()
+
+        imgui.end()
+        if not still_open:
+            self.show_map_viewer = False
+
+    def render_about_modal(self):
+        if self.open_about_modal:
+            imgui.open_popup("About NRSC5 GUI")
+            self.open_about_modal = False
+
+        flags = imgui.WindowFlags_.always_auto_resize | imgui.WindowFlags_.no_saved_settings
+        opened, visible = imgui.begin_popup_modal("About NRSC5 GUI", True, flags)
+        if opened:
+            if self.logo_texture is not None:
+                avail_w = imgui.get_content_region_avail().x
+                logo_sz = 96.0
+                imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(0.0, (avail_w - logo_sz) * 0.5))
+                imgui.image(imgui.ImTextureRef(self.logo_texture.texture_id()), imgui.ImVec2(logo_sz, logo_sz))
+
+            imgui.text(f"NRSC5 GUI {self.VERSION}")
+            imgui.text("A graphical interface for nrsc5.")
+            imgui.text("Copyright (C) 2017-2019 Cody Nybo & Clayton Smith")
+            imgui.text_link_open_url("https://github.com/cmnybo/nrsc5-gui", "https://github.com/cmnybo/nrsc5-gui")
+            imgui.separator()
+            imgui.text("Authors:")
+            imgui.bullet_text("Cody Nybo <cmnybo@gmail.com>")
+            imgui.bullet_text("Clayton Smith <argilo@gmail.com>")
+            imgui.separator()
+
+            imgui.begin_child("license_text", imgui.ImVec2(420, 120), imgui.ChildFlags_.borders)
+            imgui.text_wrapped(
+                "NRSC5 GUI is free software: you can redistribute it and/or modify "
+                "it under the terms of the GNU General Public License as published by "
+                "the Free Software Foundation, either version 3 of the License, or "
+                "(at your option) any later version.\n\n"
+                "This program is distributed in the hope that it will be useful, "
+                "but WITHOUT ANY WARRANTY; without even the implied warranty of "
+                "MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the "
+                "GNU General Public License for more details."
+            )
+            imgui.end_child()
+
+            imgui.spacing()
+            if imgui.button("Close", imgui.ImVec2(100, 0)) or not visible:
+                imgui.close_current_popup()
+            imgui.end_popup()
+
+    def render_error_modal(self):
+        if self.open_error_modal:
+            imgui.open_popup("Error")
+            self.open_error_modal = False
+
+        flags = imgui.WindowFlags_.always_auto_resize | imgui.WindowFlags_.no_saved_settings
+        opened, visible = imgui.begin_popup_modal("Error", True, flags)
+        if opened:
+            imgui.text_wrapped(self.error_message)
+            imgui.spacing()
+            if imgui.button("OK", imgui.ImVec2(100, 0)) or not visible:
+                imgui.close_current_popup()
+            imgui.end_popup()
+
+    def show_gui(self):
+        self.ensure_static_textures()
+        self.sync_dynamic_textures()
+
+        vp = imgui.get_main_viewport()
+        self.main_window_pos = (int(vp.pos.x), int(vp.pos.y))
+        self.main_window_size = (int(vp.size.x), int(vp.size.y))
+
+        # Keep idle FPS responsive enough for smooth radar animation when active
+        runner_params = hello_imgui.get_runner_params()
+        with self.lock:
+            animating = (
+                self.show_map_viewer
+                and self.map_data["viewer_config"]["mode"] == 1
+                and self.map_data["viewer_config"]["animate"]
+                and len(self.weather_maps) > 1
+            )
+        runner_params.fps_idling.enable_idling = not animating
+        runner_params.fps_idling.fps_idle = 10.0
+
+        with self.lock:
+            info = {
+                "callsign": self.stream_info["callsign"],
+                "slogan": self.stream_info["slogan"],
+                "title": self.stream_info["title"],
+                "artist": self.stream_info["artist"],
+                "album": self.stream_info["album"],
+                "bitrate": self.stream_info["bitrate"],
+                "mer": list(self.stream_info["mer"]),
+                "ber": list(self.stream_info["ber"]),
+                "gain": self.stream_info["gain"],
+            }
+
+        self.render_toolbar()
+        self.render_tuning_bar()
+
+        # Reserve space at the bottom for Track Info + Status Bar
+        style = imgui.get_style()
+        frame_h = imgui.get_frame_height_with_spacing()
+        bottom_h = (
+            imgui.get_text_line_height_with_spacing()
+            + frame_h * 3.0
+            + imgui.get_text_line_height_with_spacing()
+            + style.item_spacing.y * 4.0
+        )
+
+        imgui.begin_child("tab_container", imgui.ImVec2(0.0, -bottom_h))
+        if imgui.begin_tab_bar("main_tabs"):
+            if imgui.begin_tab_item_simple("Album Art"):
+                self.active_tab = 0
+                self.render_album_art_tab()
+                imgui.end_tab_item()
+            if imgui.begin_tab_item_simple("Info"):
+                self.active_tab = 1
+                self.render_info_tab(info)
+                imgui.end_tab_item()
+            if imgui.begin_tab_item_simple("Settings"):
+                self.active_tab = 2
+                self.render_settings_tab(info)
+                imgui.end_tab_item()
+            if imgui.begin_tab_item_simple("Bookmarks"):
+                self.active_tab = 3
+                self.render_bookmarks_tab()
+                imgui.end_tab_item()
+            if imgui.begin_tab_item_simple("Maps"):
+                self.active_tab = 4
+                self.render_maps_tab()
+                imgui.end_tab_item()
+            imgui.end_tab_bar()
+        imgui.end_child()
+
+        self.render_track_info(info)
+        self.render_status_bar(info)
+
+        self.render_map_viewer()
+        self.render_about_modal()
+        self.render_error_modal()
+
+    def shutdown(self):
         self.playing = False
 
-        # kill nrsc5 if it's running
         if self.radio:
-            self.radio.stop()
-            self.radio.close()
+            try:
+                self.radio.stop()
+                self.radio.close()
+            except Exception as exc:
+                logging.warning("Error closing radio on shutdown: %s", exc)
             self.radio = None
 
-        # shut down status timer if it's running
-        if self.status_timer is not None:
-            self.status_timer.cancel()
-
+        # Drain audio queue cleanly before sending sentinel
+        while not self.audio_queue.empty():
+            try:
+                self.audio_queue.get_nowait()
+                self.audio_queue.task_done()
+            except queue.Empty:
+                break
         self.audio_queue.put(None)
-        self.audio_thread.join()
+        self.audio_thread.join(timeout=2.0)
 
-        # save settings
+        # Release GPU textures while rendering backend is still alive
+        self.cover_texture = None
+        self.map_thumb_texture = None
+        self.viewer_texture = None
+        self.viewer_cache.clear()
+        self.icon_weather_texture = None
+        self.logo_texture = None
+        self.radar_key_texture = None
+
         try:
             with open("config.json", mode="w") as file:
-                window_x, window_y = self.main_window.get_position()
-                width, height = self.main_window.get_size()
+                sorted_bookmarks = sorted(self.bookmarks, key=lambda t: t[2])
                 config = {
                     "config_version": self.VERSION,
-                    "window_x": window_x,
-                    "window_y": window_y,
-                    "width": width,
-                    "height": height,
-                    "frequency": self.spin_freq.get_value(),
-                    "stream": int(self.spin_stream.get_value()),
-                    "gain": self.spin_gain.get_value(),
-                    "auto_gain": self.cb_auto_gain.get_active(),
-                    "ppm_error": int(self.spin_ppm.get_value()),
-                    "rtl": int(self.spin_rtl.get_value()),
-                    "bookmarks": self.bookmarks,
+                    "window_x": self.main_window_pos[0],
+                    "window_y": self.main_window_pos[1],
+                    "width": self.main_window_size[0],
+                    "height": self.main_window_size[1],
+                    "frequency": self.frequency,
+                    "stream": int(self.stream),
+                    "gain": self.gain,
+                    "auto_gain": self.auto_gain,
+                    "ppm_error": int(self.ppm_error),
+                    "rtl": int(self.rtl_device),
+                    "bookmarks": sorted_bookmarks,
                     "map_data": self.map_data,
                 }
-                # sort bookmarks
-                config["bookmarks"].sort(key=lambda t: t[2])
-
                 json.dump(config, file, indent=2)
 
             with open("station_logos.json", mode="w") as file:
@@ -977,181 +1662,29 @@ class NRSC5GUI(object):
         except OSError:
             logging.error("Unable to save config")
 
+    def run(self):
+        params = hello_imgui.RunnerParams()
+        params.app_window_params.window_title = "NRSC5 GUI"
+        params.app_window_params.window_geometry.size = self.main_window_size
+        if self.has_saved_window_pos:
+            params.app_window_params.window_geometry.position = self.main_window_pos
+            params.app_window_params.window_geometry.position_mode = hello_imgui.WindowPositionMode.from_coords
+        params.app_window_params.window_geometry.window_size_measure_mode = (
+            hello_imgui.WindowSizeMeasureMode.screen_coords
+        )
+        params.imgui_window_params.default_imgui_window_type = (
+            hello_imgui.DefaultImGuiWindowType.provide_full_screen_window
+        )
+        params.imgui_window_params.enable_viewports = True
+        params.callbacks.default_icon_font = hello_imgui.DefaultIconFont.font_awesome6
+        params.callbacks.show_gui = self.show_gui
+        params.callbacks.before_exit = self.shutdown
+        params.ini_disable = True
 
-class NRSC5Map(object):
-    def __init__(self, parent, callback, data):
-        # setup gui
-        builder = Gtk.Builder()
-        builder.add_from_file("map_form.glade")
-        builder.connect_signals(self)
-
-        self.parent = parent
-        self.callback = callback
-        self.data = data  # map data
-        self.animate_timer = None
-        self.animate_busy = False
-        self.animate_stop = False
-        self.weather_maps = parent.weather_maps  # list of weather maps sorted by time
-        self.map_index = 0  # the index of the next weather map to display
-
-        # get the controls
-        self.map_window = builder.get_object("map_window")
-        self.img_map = builder.get_object("img_map")
-        self.rad_map_weather = builder.get_object("rad_map_weather")
-        self.rad_map_traffic = builder.get_object("rad_map_traffic")
-        self.chk_animate = builder.get_object("chk_animate")
-        self.chk_scale = builder.get_object("chk_scale")
-        self.spin_speed = builder.get_object("spin_speed")
-        self.adj_speed = builder.get_object("adj_speed")
-        self.img_key = builder.get_object("img_key")
-
-        self.map_window.connect("delete-event", self.on_map_window_delete)
-
-        self.config = data["viewer_config"]
-        self.map_window.resize(*self.config["window_size"])
-        self.map_window.move(*self.config["window_pos"])
-        if self.config["mode"] == 0:
-            self.rad_map_traffic.set_active(True)
-        elif self.config["mode"] == 1:
-            self.rad_map_weather.set_active(True)
-        self.set_map(self.config["mode"])
-
-        self.chk_animate.set_active(self.config["animate"])
-        self.chk_scale.set_active(self.config["scale"])
-        self.spin_speed.set_value(self.config["animation_speed"])
-
-    def on_rad_map_toggled(self, btn):
-        if btn.get_active():
-            if btn == self.rad_map_traffic:
-                self.config["mode"] = 0
-                self.img_key.set_visible(False)
-
-                # stop animation if it's enabled
-                if self.animate_timer is not None:
-                    self.animate_timer.cancel()
-                    self.animate_timer = None
-
-                self.set_map(0)  # show the traffic map
-
-            elif btn == self.rad_map_weather:
-                self.config["mode"] = 1
-                self.img_key.set_visible(True)  # show the key for the weather radar
-
-                # check if animate is enabled and start animation
-                if self.config["animate"] and self.animate_timer is None:
-                    self.animate_timer = threading.Timer(0.05, self.animate)
-                    self.animate_timer.start()
-
-                # no animation, just show the current map
-                elif not self.config["animate"]:
-                    self.set_map(1)
-
-    def on_chk_animate_toggled(self, _btn):
-        self.config["animate"] = self.chk_animate.get_active()
-
-        if self.config["animate"] and self.config["mode"] == 1:
-            # start animation
-            self.animate_timer = threading.Timer(self.config["animation_speed"], self.animate)
-            self.animate_timer.start()
-        else:
-            # stop animation
-            if self.animate_timer is not None:
-                self.animate_timer.cancel()
-                self.animate_timer = None
-            self.map_index = len(self.weather_maps)-1  # reset the animation index
-            self.set_map(self.config["mode"])  # show the most recent map
-
-    def on_chk_scale_toggled(self, btn):
-        self.config["scale"] = btn.get_active()
-        if self.config["mode"] == 1:
-            if self.config["animate"]:
-                i = len(self.weather_maps)-1 if (self.map_index-1 < 0) else self.map_index-1
-                self.show_image(self.weather_maps[i], self.config["scale"])
-            else:
-                self.show_image(self.data["weather_now"], self.config["scale"])
-
-    def on_spin_speed_value_changed(self, _spn):
-        self.config["animation_speed"] = self.adj_speed.get_value()
-
-    def on_map_window_delete(self, *_args):
-        # cancel the timer if it's running
-        if self.animate_timer is not None:
-            self.animate_timer.cancel()
-            self.animate_stop = True
-
-        # wait for animation to finish
-        while self.animate_busy:
-            self.parent.debugLog("Waiting for animation to finish")
-            if self.animate_timer is not None:
-                self.animate_timer.cancel()
-            time.sleep(0.25)
-
-        self.config["window_pos"] = self.map_window.get_position()
-        self.config["window_size"] = self.map_window.get_size()
-        self.callback()
-
-    def animate(self):
-        filename = self.weather_maps[self.map_index] if self.weather_maps else ""
-        if os.path.isfile(filename):
-            self.animate_busy = True
-
-            if self.config["scale"]:
-                map_img = img_to_pixbuf(Image.open(filename).resize((600, 600), Image.LANCZOS))
-            else:
-                map_img = img_to_pixbuf(Image.open(filename))
-
-            if self.config["animate"] and self.config["mode"] == 1 and not self.animate_stop:
-                self.img_map.set_from_pixbuf(map_img)
-                self.map_index += 1
-                if self.map_index >= len(self.weather_maps):
-                    self.map_index = 0
-                    self.animate_timer = threading.Timer(2, self.animate)  # show the last image for a longer time
-                else:
-                    self.animate_timer = threading.Timer(self.config["animation_speed"], self.animate)
-
-                self.animate_timer.start()
-            else:
-                self.animate_timer = None
-
-            self.animate_busy = False
-        else:
-            self.chk_animate.set_active(False)  # stop animation if image was not found
-            self.map_index = 0
-
-    def show_image(self, filename, scale):
-        if os.path.isfile(filename):
-            if scale:
-                map_img = Image.open(filename).resize((600, 600), Image.LANCZOS)
-            else:
-                map_img = Image.open(filename)
-
-            self.img_map.set_from_pixbuf(img_to_pixbuf(map_img))
-        else:
-            self.img_map.set_from_stock(Gtk.STOCK_MISSING_IMAGE, Gtk.IconSize.LARGE_TOOLBAR)
-
-    def set_map(self, map_type):
-        if map_type == 0:
-            self.show_image(os.path.join("map", "traffic_map.png"), False)
-        elif map_type == 1:
-            self.show_image(self.data["weather_now"], self.config["scale"])
-
-    def updated(self):
-        if self.config["mode"] == 0:
-            self.set_map(0)
-        elif self.config["mode"] == 1:
-            self.set_map(1)
-            self.map_index = len(self.weather_maps)-1
-
-
-def img_to_pixbuf(img):
-    """convert PIL.Image to GdkPixbuf.Pixbuf"""
-    data = GLib.Bytes.new(img.tobytes())
-    return GdkPixbuf.Pixbuf.new_from_bytes(data, GdkPixbuf.Colorspace.RGB, 'A' in img.getbands(),
-                                           8, img.width, img.height, len(img.getbands())*img.width)
+        immapp.run(params)
 
 
 if __name__ == "__main__":
-    os.chdir(sys.path[0])
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
     nrsc5_gui = NRSC5GUI()
-    nrsc5_gui.main_window.show()
-    Gtk.main()
+    nrsc5_gui.run()

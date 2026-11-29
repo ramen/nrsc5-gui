@@ -4,17 +4,18 @@ It will also display weather radar and traffic maps if the radio station provide
 
 # Dependencies
 
-The folowing programs are required to run NRSC5-GUI
+The following programs are required to run NRSC5-GUI
 
 * [Python 3](https://www.python.org/downloads/release)
-* [PyGObject](https://pygobject.readthedocs.io/en/latest/)
+* [imgui-bundle](https://pthom.github.io/imgui_bundle/)
+* [NumPy](https://numpy.org/)
 * [Pillow](https://pillow.readthedocs.io/en/stable/)
 * [PyAudio](https://people.csail.mit.edu/hubert/pyaudio/)
 * [nrsc5](https://github.com/theori-io/nrsc5)
 
 
 # Setup
-1. Install the latest version of Python 3, PyGObject, Pillow and PyAudio.
+1. Install the latest version of Python 3, imgui-bundle, NumPy, Pillow and PyAudio.
 2. Compile and install nrsc5.
 3. Install nrsc5-gui files in a directory where you have write permissions.
 
