@@ -1415,13 +1415,18 @@ class NRSC5GUI:
             pos = viewer_cfg["window_pos"]
             size = viewer_cfg["window_size"]
 
-        imgui.set_next_window_pos(imgui.ImVec2(float(pos[0]), float(pos[1])), imgui.Cond_.appearing)
-        imgui.set_next_window_size(imgui.ImVec2(float(size[0]), float(size[1])), imgui.Cond_.appearing)
+        vp = imgui.get_main_viewport()
+        w = min(float(size[0]), max(200.0, vp.size.x - 16.0))
+        h = min(float(size[1]), max(200.0, vp.size.y - 16.0))
+        x = min(max(float(pos[0]), vp.pos.x), max(vp.pos.x, vp.pos.x + vp.size.x - w))
+        y = min(max(float(pos[1]), vp.pos.y), max(vp.pos.y, vp.pos.y + vp.size.y - h))
+        imgui.set_next_window_pos(imgui.ImVec2(x, y), imgui.Cond_.appearing)
+        imgui.set_next_window_size(imgui.ImVec2(w, h), imgui.Cond_.appearing)
         if self.focus_map_viewer:
             imgui.set_next_window_focus()
             self.focus_map_viewer = False
 
-        expanded, still_open = imgui.begin("Map Viewer", True)
+        expanded, still_open = imgui.begin("Map Viewer", True, imgui.WindowFlags_.no_docking)
         if expanded:
             cur_pos = imgui.get_window_pos()
             cur_size = imgui.get_window_size()
@@ -1562,13 +1567,18 @@ class NRSC5GUI:
 
         pos = self.track_log_config["window_pos"]
         size = self.track_log_config["window_size"]
-        imgui.set_next_window_pos(imgui.ImVec2(float(pos[0]), float(pos[1])), imgui.Cond_.appearing)
-        imgui.set_next_window_size(imgui.ImVec2(float(size[0]), float(size[1])), imgui.Cond_.appearing)
+        vp = imgui.get_main_viewport()
+        w = min(float(size[0]), max(200.0, vp.size.x - 16.0))
+        h = min(float(size[1]), max(200.0, vp.size.y - 16.0))
+        x = min(max(float(pos[0]), vp.pos.x), max(vp.pos.x, vp.pos.x + vp.size.x - w))
+        y = min(max(float(pos[1]), vp.pos.y), max(vp.pos.y, vp.pos.y + vp.size.y - h))
+        imgui.set_next_window_pos(imgui.ImVec2(x, y), imgui.Cond_.appearing)
+        imgui.set_next_window_size(imgui.ImVec2(w, h), imgui.Cond_.appearing)
         if self.focus_track_log:
             imgui.set_next_window_focus()
             self.focus_track_log = False
 
-        expanded, still_open = imgui.begin("Track History", True)
+        expanded, still_open = imgui.begin("Track History", True, imgui.WindowFlags_.no_docking)
         if expanded:
             cur_pos = imgui.get_window_pos()
             cur_size = imgui.get_window_size()
@@ -1999,13 +2009,17 @@ class NRSC5GUI:
         params.imgui_window_params.default_imgui_window_type = (
             hello_imgui.DefaultImGuiWindowType.provide_full_screen_window
         )
-        params.imgui_window_params.enable_viewports = True
+        params.imgui_window_params.enable_viewports = False
         params.callbacks.default_icon_font = hello_imgui.DefaultIconFont.font_awesome6
+        params.callbacks.post_init = self._disable_docking
         params.callbacks.show_gui = self.show_gui
         params.callbacks.before_exit = self.shutdown
         params.ini_disable = True
 
         immapp.run(params)
+
+    def _disable_docking(self):
+        imgui.get_io().config_flags &= ~int(imgui.ConfigFlags_.docking_enable)
 
 
 if __name__ == "__main__":
