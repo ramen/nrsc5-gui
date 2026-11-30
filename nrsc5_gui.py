@@ -1557,11 +1557,20 @@ class NRSC5GUI:
             imgui.set_next_window_focus()
             self.focus_map_viewer = False
 
-        flags = imgui.WindowFlags_.no_docking | imgui.WindowFlags_.no_collapse
+        flags = imgui.WindowFlags_.no_docking | imgui.WindowFlags_.no_collapse | imgui.WindowFlags_.no_resize
         expanded, still_open = imgui.begin("Map Viewer", True, flags)
         if expanded:
+            vp = imgui.get_window_viewport()
+            main_vp = imgui.get_main_viewport()
             cur_pos = imgui.get_window_pos()
             cur_size = imgui.get_window_size()
+            if vp.id_ != main_vp.id_ and vp.platform_window_created and vp.size.x > 0 and vp.size.y > 0:
+                if abs(cur_size.x - vp.size.x) > 1.0 or abs(cur_size.y - vp.size.y) > 1.0:
+                    imgui.set_window_size(vp.size)
+                if abs(cur_pos.x - vp.pos.x) > 1.0 or abs(cur_pos.y - vp.pos.y) > 1.0:
+                    imgui.set_window_pos(vp.pos)
+                cur_pos = vp.pos
+                cur_size = vp.size
             with self.lock:
                 self.map_data["viewer_config"]["window_pos"] = [int(cur_pos.x), int(cur_pos.y)]
                 self.map_data["viewer_config"]["window_size"] = [int(cur_size.x), int(cur_size.y)]
@@ -1705,11 +1714,20 @@ class NRSC5GUI:
             imgui.set_next_window_focus()
             self.focus_track_log = False
 
-        flags = imgui.WindowFlags_.no_docking | imgui.WindowFlags_.no_collapse
+        flags = imgui.WindowFlags_.no_docking | imgui.WindowFlags_.no_collapse | imgui.WindowFlags_.no_resize
         expanded, still_open = imgui.begin("Track History", True, flags)
         if expanded:
+            vp = imgui.get_window_viewport()
+            main_vp = imgui.get_main_viewport()
             cur_pos = imgui.get_window_pos()
             cur_size = imgui.get_window_size()
+            if vp.id_ != main_vp.id_ and vp.platform_window_created and vp.size.x > 0 and vp.size.y > 0:
+                if abs(cur_size.x - vp.size.x) > 1.0 or abs(cur_size.y - vp.size.y) > 1.0:
+                    imgui.set_window_size(vp.size)
+                if abs(cur_pos.x - vp.pos.x) > 1.0 or abs(cur_pos.y - vp.pos.y) > 1.0:
+                    imgui.set_window_pos(vp.pos)
+                cur_pos = vp.pos
+                cur_size = vp.size
             self.track_log_config["window_pos"] = [int(cur_pos.x), int(cur_pos.y)]
             self.track_log_config["window_size"] = [int(cur_size.x), int(cur_size.y)]
 
@@ -2169,6 +2187,7 @@ class NRSC5GUI:
     def _configure_imgui(self):
         io = imgui.get_io()
         io.config_flags &= ~int(imgui.ConfigFlags_.docking_enable)
+        io.config_windows_resize_from_edges = False
         io.config_viewports_no_auto_merge = True
         io.config_viewports_no_decoration = False
         io.config_viewports_no_default_parent = True
