@@ -16,6 +16,7 @@
 #    You should have received a copy of the GNU General Public License
 #    along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import collections
 import glob
 import io
 import json
@@ -66,6 +67,9 @@ def pack_station_id(frequency, stream):
 class NRSC5GUI:
     AUDIO_SAMPLE_RATE = 44100
     AUDIO_SAMPLES_PER_FRAME = 2048
+    AUDIO_PREBUFFER_FRAMES = 4
+    AUDIO_BUFFER_MAX_FRAMES = 32
+    AUDIO_FRAMES_PER_BUFFER = AUDIO_SAMPLES_PER_FRAME * 2
     MAP_FILE = "map.png"
     VERSION = "2.0.0"
 
@@ -80,8 +84,15 @@ class NRSC5GUI:
 
         self.lock = threading.RLock()
         self.radio = None
-        self.audio_queue = queue.Queue(maxsize=64)
+        self.audio_cond = threading.Condition()
+        self.audio_buffer = collections.deque()
+        self.audio_buffering = True
+        self.audio_stop = False
+        self.audio_overruns = 0
+        self.audio_underruns = 0
         self.audio_thread = threading.Thread(target=self.audio_worker, daemon=True)
+        self.lot_queue = queue.Queue(maxsize=64)
+        self.lot_thread = threading.Thread(target=self.lot_worker, daemon=True)
         self.playing = False
 
         # Tuning & settings
@@ -179,6 +190,7 @@ class NRSC5GUI:
         self.load_settings()
         self.process_weather_maps()
         self.audio_thread.start()
+        self.lot_thread.start()
 
     def init_stream_info(self):
         with self.lock:
@@ -304,6 +316,7 @@ class NRSC5GUI:
         if self.playing:
             return
 
+        self.clear_audio_buffer()
         self.playing = True
         with self.lock:
             self.last_xhdr = ""
@@ -321,6 +334,7 @@ class NRSC5GUI:
                     pass
                 self.radio = None
             self.playing = False
+            self.clear_audio_buffer()
             self.error_message = str(exc)
             self.open_error_modal = True
             return
@@ -341,6 +355,7 @@ class NRSC5GUI:
                 logging.warning("Error stopping radio: %s", exc)
             self.radio = None
 
+        self.clear_audio_buffer()
         self.init_stream_info()
         self.bookmarked = False
 
@@ -359,6 +374,7 @@ class NRSC5GUI:
         self.radio.start()
 
     def on_stream_changed(self):
+        self.clear_audio_buffer()
         with self.lock:
             self.last_xhdr = ""
             self.xhdr_changed = False
@@ -614,6 +630,24 @@ class NRSC5GUI:
         draw.text((pos_x + 3, pos_y), text, fill="black", font=font)
         return img_ts
 
+    def clear_audio_buffer(self):
+        with self.audio_cond:
+            self.audio_buffer.clear()
+            self.audio_buffering = True
+            self.audio_cond.notify_all()
+
+    def enqueue_audio(self, data):
+        with self.audio_cond:
+            if self.audio_stop:
+                return
+            if len(self.audio_buffer) >= self.AUDIO_BUFFER_MAX_FRAMES:
+                self.audio_buffer.popleft()
+                self.audio_overruns += 1
+                if self.audio_overruns == 1 or self.audio_overruns % 50 == 0:
+                    logging.debug("Audio buffer overrun (dropped oldest frame, total=%d)", self.audio_overruns)
+            self.audio_buffer.append(data)
+            self.audio_cond.notify()
+
     def audio_worker(self):
         audio = pyaudio.PyAudio()
         try:
@@ -622,6 +656,7 @@ class NRSC5GUI:
                 format=pyaudio.paInt16,
                 channels=2,
                 rate=self.AUDIO_SAMPLE_RATE,
+                frames_per_buffer=self.AUDIO_FRAMES_PER_BUFFER,
                 output_device_index=index,
                 output=True,
             )
@@ -630,18 +665,83 @@ class NRSC5GUI:
             stream = None
 
         while True:
-            samples = self.audio_queue.get()
+            with self.audio_cond:
+                while True:
+                    if self.audio_stop:
+                        samples = None
+                        break
+                    if self.audio_buffering:
+                        if len(self.audio_buffer) >= self.AUDIO_PREBUFFER_FRAMES:
+                            self.audio_buffering = False
+                            samples = self.audio_buffer.popleft()
+                            break
+                    elif self.audio_buffer:
+                        samples = self.audio_buffer.popleft()
+                        break
+                    else:
+                        self.audio_buffering = True
+                        self.audio_underruns += 1
+                        if self.audio_underruns == 1 or self.audio_underruns % 50 == 0:
+                            logging.debug("Audio buffer underrun (re-buffering, total=%d)", self.audio_underruns)
+                    self.audio_cond.wait()
+
             if samples is None:
-                self.audio_queue.task_done()
                 break
+
             if stream:
-                stream.write(samples)
-            self.audio_queue.task_done()
+                try:
+                    stream.write(samples)
+                except OSError as exc:
+                    logging.warning("Audio output error: %s", exc)
 
         if stream:
             stream.stop_stream()
             stream.close()
         audio.terminate()
+
+    def lot_worker(self):
+        while True:
+            item = self.lot_queue.get()
+            if item is None:
+                self.lot_queue.task_done()
+                break
+            try:
+                port, name, data, traffic_port, weather_port, streams_snapshot, station_str = item
+                self._process_lot_event(port, name, data, traffic_port, weather_port, streams_snapshot, station_str)
+            except Exception as exc:
+                logging.error("Error processing LOT event: %s", exc)
+            finally:
+                self.lot_queue.task_done()
+
+    def _process_lot_event(self, port, name, data, traffic_port, weather_port, streams_snapshot, station_str):
+        if self.map_dir is not None:
+            if port == traffic_port and name.startswith("TMT_"):
+                self.process_traffic_map(name, data)
+            elif port == weather_port:
+                if name.startswith("DWRO_"):
+                    self.process_weather_overlay(name, data)
+                elif name.startswith("DWRI_"):
+                    self.process_weather_info(data)
+
+        if self.aas_dir is not None:
+            path = os.path.join(self.aas_dir, name)
+            for i, stream in enumerate(streams_snapshot):
+                if port == stream.get("image"):
+                    logging.debug("Got album cover: %s", name)
+                    with open(path, "wb") as file:
+                        file.write(data)
+                    with self.lock:
+                        if self.playing and self.station_str == station_str and i == self.stream_num:
+                            self.stream_info["cover"] = name
+                elif port == stream.get("logo"):
+                    logging.debug("Got station logo: %s", name)
+                    with open(path, "wb") as file:
+                        file.write(data)
+                    with self.lock:
+                        self.station_logos.setdefault(station_str, ["", "", "", ""])
+                        self.station_logos[station_str][i] = name
+                        if self.playing and self.station_str == station_str and i == self.stream_num:
+                            self.stream_info["logo"] = name
 
     def update_bitrate(self, bits):
         kbps = bits * self.AUDIO_SAMPLE_RATE / self.AUDIO_SAMPLES_PER_FRAME / 1000
@@ -687,10 +787,7 @@ class NRSC5GUI:
                     self.update_bitrate(len(evt.data) * 8)
         elif evt_type == nrsc5.EventType.AUDIO:
             if self.playing and evt.program == self.stream_num:
-                try:
-                    self.audio_queue.put(evt.data, timeout=0.1)
-                except queue.Full:
-                    pass
+                self.enqueue_audio(evt.data)
         elif evt_type == nrsc5.EventType.ID3:
             with self.lock:
                 if evt.program == self.stream_num:
@@ -741,40 +838,19 @@ class NRSC5GUI:
             logging.debug("LOT port=%s", evt.port)
 
             with self.lock:
-                traffic_port = self.traffic_port
-                weather_port = self.weather_port
-                streams_snapshot = list(self.streams)
-                station_str = self.station_str
-                stream_num = self.stream_num
-
-            if self.map_dir is not None:
-                if evt.port == traffic_port and evt.name.startswith("TMT_"):
-                    self.process_traffic_map(evt.name, evt.data)
-                elif evt.port == weather_port:
-                    if evt.name.startswith("DWRO_"):
-                        self.process_weather_overlay(evt.name, evt.data)
-                    elif evt.name.startswith("DWRI_"):
-                        self.process_weather_info(evt.data)
-
-            if self.aas_dir is not None:
-                path = os.path.join(self.aas_dir, evt.name)
-                for i, stream in enumerate(streams_snapshot):
-                    if evt.port == stream.get("image"):
-                        logging.debug("Got album cover: %s", evt.name)
-                        with open(path, "wb") as file:
-                            file.write(evt.data)
-                        with self.lock:
-                            if i == stream_num:
-                                self.stream_info["cover"] = evt.name
-                    elif evt.port == stream.get("logo"):
-                        logging.debug("Got station logo: %s", evt.name)
-                        with open(path, "wb") as file:
-                            file.write(evt.data)
-                        with self.lock:
-                            self.station_logos.setdefault(station_str, ["", "", "", ""])
-                            self.station_logos[station_str][i] = evt.name
-                            if i == stream_num:
-                                self.stream_info["logo"] = evt.name
+                job = (
+                    evt.port,
+                    evt.name,
+                    evt.data,
+                    self.traffic_port,
+                    self.weather_port,
+                    [dict(s) for s in self.streams],
+                    self.station_str,
+                )
+            try:
+                self.lot_queue.put_nowait(job)
+            except queue.Full:
+                logging.warning("LOT queue full; dropping %s", evt.name)
         elif evt_type == nrsc5.EventType.SIS:
             with self.lock:
                 if evt.name:
@@ -1847,10 +1923,17 @@ class NRSC5GUI:
         self.ensure_static_textures()
         self.sync_dynamic_textures()
 
+        play_log_snapshot = None
         with self.lock:
             if self.play_log_dirty:
-                self.play_log.save()
+                play_log_snapshot = play_log.PlayLog(
+                    path=self.play_log.path,
+                    retention_hours=self.play_log.retention_hours,
+                )
+                play_log_snapshot.entries = list(self.play_log.entries)
                 self.play_log_dirty = False
+        if play_log_snapshot is not None:
+            play_log_snapshot.save()
 
         vp = imgui.get_main_viewport()
         self.main_window_pos = (int(vp.pos.x), int(vp.pos.y))
@@ -1938,15 +2021,22 @@ class NRSC5GUI:
                 logging.warning("Error closing radio on shutdown: %s", exc)
             self.radio = None
 
-        # Drain audio queue cleanly before sending sentinel
-        while not self.audio_queue.empty():
+        # Stop audio worker cleanly
+        with self.audio_cond:
+            self.audio_buffer.clear()
+            self.audio_stop = True
+            self.audio_cond.notify_all()
+        self.audio_thread.join(timeout=2.0)
+
+        # Drain LOT queue cleanly before sending sentinel
+        while not self.lot_queue.empty():
             try:
-                self.audio_queue.get_nowait()
-                self.audio_queue.task_done()
+                self.lot_queue.get_nowait()
+                self.lot_queue.task_done()
             except queue.Empty:
                 break
-        self.audio_queue.put(None)
-        self.audio_thread.join(timeout=2.0)
+        self.lot_queue.put(None)
+        self.lot_thread.join(timeout=2.0)
 
         # Release GPU textures while rendering backend is still alive
         self.cover_texture = None
