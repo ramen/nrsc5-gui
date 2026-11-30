@@ -32,9 +32,10 @@ from datetime import datetime, timezone
 import numpy as np
 from PIL import Image, ImageFont, ImageDraw
 import pyaudio
-from imgui_bundle import imgui, immapp, hello_imgui, icons_fontawesome_6
+from imgui_bundle import imgui, immapp, hello_imgui, icons_fontawesome_6, portable_file_dialogs as pfd
 
 import nrsc5
+import play_log
 
 
 def load_texture_from_pil(pil_img):
@@ -135,6 +136,19 @@ class NRSC5GUI:
         # Map viewer & dialog state
         self.show_map_viewer = False
         self.focus_map_viewer = False
+        self.show_track_log = False
+        self.focus_track_log = False
+        self.track_log_config = {
+            "window_pos": [460, 64],
+            "window_size": [600, 460],
+            "retention_hours": play_log.DEFAULT_RETENTION_HOURS,
+            "view_mode": "timeline",
+        }
+        self.play_log = play_log.PlayLog(retention_hours=play_log.DEFAULT_RETENTION_HOURS)
+        self.play_log_dirty = False
+        self.track_log_export_dialog = None
+        self.track_log_status = ""
+        self.track_log_status_time = 0.0
         self.open_about_modal = False
         self.error_message = ""
         self.open_error_modal = False
@@ -222,8 +236,26 @@ class NRSC5GUI:
                 self.ppm_error = int(config.get("ppm_error", self.ppm_error))
                 self.rtl_device = int(config.get("rtl", self.rtl_device))
                 self.bookmarks = list(config.get("bookmarks", []))
+
+                if "track_log_config" in config and isinstance(config["track_log_config"], dict):
+                    loaded_tl = config["track_log_config"]
+                    pos = loaded_tl.get("window_pos")
+                    if isinstance(pos, list) and len(pos) == 2:
+                        self.track_log_config["window_pos"] = [int(pos[0]), int(pos[1])]
+                    sz = loaded_tl.get("window_size")
+                    if isinstance(sz, list) and len(sz) == 2:
+                        self.track_log_config["window_size"] = [max(360, int(sz[0])), max(240, int(sz[1]))]
+                    if "retention_hours" in loaded_tl:
+                        self.track_log_config["retention_hours"] = play_log.clamp_retention(loaded_tl["retention_hours"])
+                    if loaded_tl.get("view_mode") in ("timeline", "top_played"):
+                        self.track_log_config["view_mode"] = loaded_tl["view_mode"]
         except (OSError, json.decoder.JSONDecodeError, ValueError, TypeError):
             logging.warning("Unable to load config")
+
+        self.play_log = play_log.PlayLog.load(
+            play_log.PlayLog.DEFAULT_FILENAME,
+            retention_hours=self.track_log_config["retention_hours"],
+        )
 
         base_dir = os.path.dirname(os.path.abspath(__file__))
         self.aas_dir = os.path.join(base_dir, "aas")
@@ -672,6 +704,22 @@ class NRSC5GUI:
                         self.last_xhdr = evt.xhdr.param
                         self.xhdr_changed = True
                         logging.debug("XHDR changed: %s", evt.xhdr.param)
+                if self.playing and 0 <= evt.program < 4:
+                    title = (evt.title or "").strip()
+                    artist = (evt.artist or "").strip()
+                    album = (evt.album or "").strip()
+                    if title and artist:
+                        if self.play_log.try_push(
+                            play_log.now_millis(),
+                            title,
+                            artist,
+                            self.frequency,
+                            evt.program + 1,
+                            album=album,
+                            call_sign=self.stream_info["callsign"],
+                            slogan=self.stream_info["slogan"],
+                        ):
+                            self.play_log_dirty = True
         elif evt_type == nrsc5.EventType.SIG:
             with self.lock:
                 for service in evt:
@@ -959,6 +1007,15 @@ class NRSC5GUI:
                     self.focus_map_viewer = True
         if imgui.is_item_hovered():
             imgui.set_tooltip("Weather and Traffic Map Viewer")
+
+        imgui.same_line()
+        if imgui.button(f"{icons_fontawesome_6.ICON_FA_CLOCK_ROTATE_LEFT}##btn_track_log", imgui.ImVec2(btn_w, btn_h)):
+            if not self.show_track_log:
+                self.show_track_log = True
+            else:
+                self.focus_track_log = True
+        if imgui.is_item_hovered():
+            imgui.set_tooltip("Recently Played Tracks")
 
         imgui.same_line()
         if imgui.button(f"{icons_fontawesome_6.ICON_FA_CIRCLE_INFO}##about", imgui.ImVec2(btn_w, btn_h)):
@@ -1473,6 +1530,261 @@ class NRSC5GUI:
         if not still_open:
             self.show_map_viewer = False
 
+    def current_station_display(self):
+        freq = round(float(self.frequency), 1)
+        stream = int(self.stream)
+        label = f"{freq:.1f}-{stream}"
+        with self.lock:
+            callsign = self.stream_info["callsign"].strip() if self.playing else ""
+        if callsign:
+            return f"{label} ({callsign})"
+        station_id = pack_station_id(freq, stream)
+        for bm in self.bookmarks:
+            if len(bm) >= 3 and bm[2] == station_id and bm[1]:
+                return f"{label} ({bm[1]})"
+        return label
+
+    def render_track_log(self):
+        if self.track_log_export_dialog is not None and self.track_log_export_dialog.ready(0):
+            export_path = self.track_log_export_dialog.result()
+            self.track_log_export_dialog = None
+            if export_path:
+                try:
+                    with self.lock:
+                        count = self.play_log.export_csv(export_path, self.frequency, self.stream)
+                    self.track_log_status = f"Exported {count} {'play' if count == 1 else 'plays'}"
+                except OSError as exc:
+                    self.track_log_status = f"Export failed: {exc}"
+                self.track_log_status_time = time.monotonic()
+
+        if not self.show_track_log:
+            return
+
+        pos = self.track_log_config["window_pos"]
+        size = self.track_log_config["window_size"]
+        imgui.set_next_window_pos(imgui.ImVec2(float(pos[0]), float(pos[1])), imgui.Cond_.appearing)
+        imgui.set_next_window_size(imgui.ImVec2(float(size[0]), float(size[1])), imgui.Cond_.appearing)
+        if self.focus_track_log:
+            imgui.set_next_window_focus()
+            self.focus_track_log = False
+
+        expanded, still_open = imgui.begin("Track History", True)
+        if expanded:
+            cur_pos = imgui.get_window_pos()
+            cur_size = imgui.get_window_size()
+            self.track_log_config["window_pos"] = [int(cur_pos.x), int(cur_pos.y)]
+            self.track_log_config["window_size"] = [int(cur_size.x), int(cur_size.y)]
+
+            with self.lock:
+                station_entries = self.play_log.entries_for_station(self.frequency, self.stream)
+                cur_hours = self.play_log.retention_hours
+
+            view_mode = self.track_log_config.get("view_mode", "timeline")
+
+            # Header strip
+            imgui.align_text_to_frame_padding()
+            imgui.text(self.current_station_display())
+            imgui.same_line()
+            imgui.text_disabled("|")
+            imgui.same_line()
+
+            is_timeline = view_mode == "timeline"
+            if is_timeline:
+                imgui.push_style_color(imgui.Col_.button, imgui.get_style().color_(imgui.Col_.button_active))
+            if imgui.button("Timeline##log_mode_timeline"):
+                self.track_log_config["view_mode"] = "timeline"
+                view_mode = "timeline"
+            if is_timeline:
+                imgui.pop_style_color()
+
+            imgui.same_line()
+            is_top = view_mode == "top_played"
+            if is_top:
+                imgui.push_style_color(imgui.Col_.button, imgui.get_style().color_(imgui.Col_.button_active))
+            if imgui.button("Top Played##log_mode_top"):
+                self.track_log_config["view_mode"] = "top_played"
+                view_mode = "top_played"
+            if is_top:
+                imgui.pop_style_color()
+
+            imgui.same_line()
+            imgui.text_disabled("|")
+            imgui.same_line()
+
+            play_count = len(station_entries)
+            imgui.align_text_to_frame_padding()
+            imgui.text_disabled(f"{play_count} {'play' if play_count == 1 else 'plays'}")
+
+            imgui.same_line()
+            if imgui.button(f"rolling {play_log.format_retention(cur_hours)}##log_retention"):
+                imgui.open_popup("track_log_retention_popup")
+            if imgui.is_item_hovered():
+                imgui.set_tooltip(
+                    "How far back the log keeps entries before pruning them.\n"
+                    "Capped at 5,000 entries regardless of window."
+                )
+            if imgui.begin_popup("track_log_retention_popup"):
+                imgui.text_disabled("Rolling window")
+                imgui.separator()
+                for hours in play_log.RETENTION_CHOICES:
+                    if imgui.menu_item_simple(play_log.format_retention(hours), None, hours == cur_hours):
+                        if hours != cur_hours:
+                            with self.lock:
+                                pruned = self.play_log.set_retention_hours(hours)
+                                self.track_log_config["retention_hours"] = self.play_log.retention_hours
+                                if pruned:
+                                    self.play_log_dirty = True
+                imgui.end_popup()
+
+            imgui.same_line()
+            imgui.begin_disabled(play_count == 0)
+            if imgui.button(f"{icons_fontawesome_6.ICON_FA_FLOPPY_DISK} Export CSV##log_export"):
+                self.track_log_export_dialog = pfd.save_file(
+                    "Export Track History CSV",
+                    play_log.suggested_csv_filename(),
+                    ["CSV Files", "*.csv", "All Files", "*"],
+                )
+            imgui.end_disabled()
+            if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+                imgui.set_tooltip("Export current station's track history to CSV")
+
+            imgui.same_line()
+            imgui.begin_disabled(play_count == 0)
+            if imgui.button(f"{icons_fontawesome_6.ICON_FA_TRASH} Clear##log_clear"):
+                with self.lock:
+                    if self.play_log.clear_station(self.frequency, self.stream):
+                        self.play_log_dirty = True
+                station_entries = []
+                self.track_log_status = "Cleared station history"
+                self.track_log_status_time = time.monotonic()
+            imgui.end_disabled()
+            if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+                imgui.set_tooltip("Clear logged tracks for the current station")
+
+            if self.track_log_status:
+                if time.monotonic() - self.track_log_status_time > 5.0:
+                    self.track_log_status = ""
+                else:
+                    imgui.same_line()
+                    imgui.align_text_to_frame_padding()
+                    imgui.text(self.track_log_status)
+
+            imgui.separator()
+
+            if not station_entries:
+                avail = imgui.get_content_region_avail()
+                msg1 = "No tracks logged for this station yet."
+                msg2 = "Tune to a station with HD metadata and listen for a song change."
+                sz1 = imgui.calc_text_size(msg1)
+                sz2 = imgui.calc_text_size(msg2)
+                cur_y = imgui.get_cursor_pos_y()
+                imgui.set_cursor_pos_y(cur_y + max(20.0, (avail.y - (sz1.y + sz2.y + 8.0)) * 0.4))
+                imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(0.0, (avail.x - sz1.x) * 0.5))
+                imgui.text_disabled(msg1)
+                imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(0.0, (avail.x - sz2.x) * 0.5))
+                imgui.text_disabled(msg2)
+            elif view_mode == "top_played":
+                self._render_track_log_top_played(station_entries)
+            else:
+                self._render_track_log_timeline(station_entries)
+
+        imgui.end()
+        if not still_open:
+            self.show_track_log = False
+
+    def _render_track_log_timeline(self, station_entries):
+        table_flags = (
+            imgui.TableFlags_.row_bg
+            | imgui.TableFlags_.borders_inner_v
+            | imgui.TableFlags_.borders_outer
+            | imgui.TableFlags_.scroll_y
+            | imgui.TableFlags_.resizable
+        )
+        if imgui.begin_table("track_log_timeline_tbl", 4, table_flags):
+            imgui.table_setup_scroll_freeze(0, 1)
+            imgui.table_setup_column("Time", imgui.TableColumnFlags_.width_fixed, immapp.em_size(4.0))
+            imgui.table_setup_column("Title", imgui.TableColumnFlags_.width_stretch)
+            imgui.table_setup_column("Artist", imgui.TableColumnFlags_.width_stretch)
+            imgui.table_setup_column("Album", imgui.TableColumnFlags_.width_stretch)
+            imgui.table_headers_row()
+
+            sel_flags = imgui.SelectableFlags_.span_all_columns | imgui.SelectableFlags_.allow_overlap
+            for idx, entry in enumerate(reversed(station_entries)):
+                imgui.table_next_row()
+                imgui.table_next_column()
+                imgui.selectable(f"{play_log.fmt_local_hhmm(entry.ts_millis)}##tl_{idx}", False, sel_flags)
+                if imgui.is_item_hovered():
+                    imgui.set_tooltip(play_log.fmt_local_datetime(entry.ts_millis))
+                if imgui.begin_popup_context_item(f"tl_ctx_{idx}"):
+                    if imgui.menu_item_simple("Copy \"Artist - Title\""):
+                        imgui.set_clipboard_text(f"{entry.artist} - {entry.title}")
+                    imgui.end_popup()
+                imgui.table_next_column()
+                imgui.text_unformatted(entry.title)
+                imgui.table_next_column()
+                imgui.text_unformatted(entry.artist)
+                imgui.table_next_column()
+                imgui.text_unformatted(entry.album)
+
+            imgui.end_table()
+
+    def _render_track_log_top_played(self, station_entries):
+        groups = {}
+        for entry in station_entries:
+            key = (entry.artist, entry.title)
+            grp = groups.get(key)
+            if grp is None:
+                groups[key] = {
+                    "artist": entry.artist,
+                    "title": entry.title,
+                    "album": entry.album,
+                    "plays": 1,
+                    "last_ts": entry.ts_millis,
+                }
+            else:
+                grp["plays"] += 1
+                if entry.ts_millis >= grp["last_ts"]:
+                    grp["last_ts"] = entry.ts_millis
+                    if entry.album:
+                        grp["album"] = entry.album
+
+        rows = sorted(groups.values(), key=lambda g: (g["plays"], g["last_ts"]), reverse=True)
+
+        table_flags = (
+            imgui.TableFlags_.row_bg
+            | imgui.TableFlags_.borders_inner_v
+            | imgui.TableFlags_.borders_outer
+            | imgui.TableFlags_.scroll_y
+            | imgui.TableFlags_.resizable
+        )
+        if imgui.begin_table("track_log_top_tbl", 4, table_flags):
+            imgui.table_setup_scroll_freeze(0, 1)
+            imgui.table_setup_column("Plays", imgui.TableColumnFlags_.width_fixed, immapp.em_size(3.5))
+            imgui.table_setup_column("Title", imgui.TableColumnFlags_.width_stretch)
+            imgui.table_setup_column("Artist", imgui.TableColumnFlags_.width_stretch)
+            imgui.table_setup_column("Last", imgui.TableColumnFlags_.width_fixed, immapp.em_size(4.0))
+            imgui.table_headers_row()
+
+            sel_flags = imgui.SelectableFlags_.span_all_columns | imgui.SelectableFlags_.allow_overlap
+            for idx, grp in enumerate(rows):
+                imgui.table_next_row()
+                imgui.table_next_column()
+                imgui.selectable(f"{grp['plays']}##top_{idx}", False, sel_flags)
+                if imgui.begin_popup_context_item(f"top_ctx_{idx}"):
+                    if imgui.menu_item_simple("Copy \"Artist - Title\""):
+                        imgui.set_clipboard_text(f"{grp['artist']} - {grp['title']}")
+                    imgui.end_popup()
+                imgui.table_next_column()
+                imgui.text_unformatted(grp["title"])
+                imgui.table_next_column()
+                imgui.text_unformatted(grp["artist"])
+                imgui.table_next_column()
+                imgui.text_unformatted(play_log.fmt_local_hhmm(grp["last_ts"]))
+                if imgui.is_item_hovered():
+                    imgui.set_tooltip(play_log.fmt_local_datetime(grp["last_ts"]))
+
+            imgui.end_table()
+
     def render_about_modal(self):
         if self.open_about_modal:
             imgui.open_popup("About NRSC5 GUI")
@@ -1532,6 +1844,11 @@ class NRSC5GUI:
     def show_gui(self):
         self.ensure_static_textures()
         self.sync_dynamic_textures()
+
+        with self.lock:
+            if self.play_log_dirty:
+                self.play_log.save()
+                self.play_log_dirty = False
 
         vp = imgui.get_main_viewport()
         self.main_window_pos = (int(vp.pos.x), int(vp.pos.y))
@@ -1604,6 +1921,7 @@ class NRSC5GUI:
         self.render_status_bar(info)
 
         self.render_map_viewer()
+        self.render_track_log()
         self.render_about_modal()
         self.render_error_modal()
 
@@ -1638,6 +1956,11 @@ class NRSC5GUI:
         self.radar_key_texture = None
 
         try:
+            with self.lock:
+                self.play_log.prune()
+                self.play_log.save()
+                self.play_log_dirty = False
+
             with open("config.json", mode="w") as file:
                 sorted_bookmarks = sorted(self.bookmarks, key=lambda t: t[2])
                 config = {
@@ -1654,6 +1977,7 @@ class NRSC5GUI:
                     "rtl": int(self.rtl_device),
                     "bookmarks": sorted_bookmarks,
                     "map_data": self.map_data,
+                    "track_log_config": self.track_log_config,
                 }
                 json.dump(config, file, indent=2)
 
