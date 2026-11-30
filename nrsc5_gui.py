@@ -64,6 +64,66 @@ def pack_station_id(frequency, stream):
     return int((frequency + 0.005) * 100) + int(stream)
 
 
+def compute_tooltip_pos(mouse_x, mouse_y, tip_w, tip_h, vp_x, vp_y, vp_w, vp_h, margin=4.0):
+    min_x = vp_x + margin
+    min_y = vp_y + margin
+    max_x = max(min_x, vp_x + vp_w - tip_w - margin)
+    max_y = max(min_y, vp_y + vp_h - tip_h - margin)
+
+    pos_x = max(min_x, min(mouse_x + 16.0, max_x))
+    pos_y = mouse_y + 16.0
+    if pos_y + tip_h > vp_y + vp_h - margin:
+        pos_y = mouse_y - tip_h - 8.0
+    pos_y = max(min_y, min(pos_y, max_y))
+    return pos_x, pos_y
+
+
+def show_tooltip(text):
+    """Render a tooltip clamped inside the host window's viewport so Dear ImGui
+    never spawns a separate OS/X11 viewport window (which tiling WMs may tile)."""
+    if not text:
+        return
+    vp = imgui.get_window_viewport()
+    style = imgui.get_style()
+    pad = style.window_padding
+    vp_w = vp.work_size.x
+    vp_h = vp.work_size.y
+    margin = 4.0
+    if vp_w > margin * 2.0 and vp_h > margin * 2.0:
+        max_text_w = max(80.0, vp_w - (pad.x + margin) * 2.0)
+        text_sz = imgui.calc_text_size(text, False, max_text_w)
+        tip_w = min(vp_w - margin * 2.0, text_sz.x + pad.x * 2.0)
+        tip_h = min(vp_h - margin * 2.0, text_sz.y + pad.y * 2.0)
+        mouse = imgui.get_mouse_pos()
+        pos_x, pos_y = compute_tooltip_pos(
+            mouse.x, mouse.y, tip_w, tip_h, vp.work_pos.x, vp.work_pos.y, vp_w, vp_h, margin=margin
+        )
+        imgui.set_next_window_viewport(vp.id_)
+        imgui.set_next_window_pos(imgui.ImVec2(pos_x, pos_y), imgui.Cond_.always)
+        need_wrap = text_sz.x >= max_text_w - 1.0
+    else:
+        max_text_w = 0.0
+        need_wrap = False
+
+    if imgui.begin_tooltip():
+        if need_wrap:
+            imgui.push_text_wrap_pos(pad.x + max_text_w + 2.0)
+        imgui.text_unformatted(text)
+        if need_wrap:
+            imgui.pop_text_wrap_pos()
+        imgui.end_tooltip()
+
+
+def begin_viewport_context_popup(popup_id):
+    if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_blocked_by_popup) and imgui.is_mouse_released(
+        imgui.MouseButton_.right
+    ):
+        imgui.open_popup(popup_id)
+    if imgui.is_popup_open(popup_id):
+        imgui.set_next_window_viewport(imgui.get_window_viewport().id_)
+    return imgui.begin_popup(popup_id)
+
+
 class NRSC5GUI:
     AUDIO_SAMPLE_RATE = 44100
     AUDIO_SAMPLES_PER_FRAME = 2048
@@ -1031,7 +1091,7 @@ class NRSC5GUI:
             self.start_playback()
         imgui.end_disabled()
         if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
-            imgui.set_tooltip("Play")
+            show_tooltip("Play")
 
         imgui.same_line()
         imgui.begin_disabled(not self.playing)
@@ -1039,7 +1099,7 @@ class NRSC5GUI:
             self.stop_playback()
         imgui.end_disabled()
         if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
-            imgui.set_tooltip("Stop")
+            show_tooltip("Stop")
 
         imgui.same_line()
         imgui.text_disabled("|")
@@ -1050,7 +1110,7 @@ class NRSC5GUI:
             self.add_bookmark()
         imgui.end_disabled()
         if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
-            imgui.set_tooltip("Bookmark Station")
+            show_tooltip("Bookmark Station")
 
         imgui.same_line()
         imgui.begin_disabled(not self.can_delete_bookmark())
@@ -1058,7 +1118,7 @@ class NRSC5GUI:
             self.delete_bookmark()
         imgui.end_disabled()
         if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
-            imgui.set_tooltip("Delete Bookmark")
+            show_tooltip("Delete Bookmark")
 
         imgui.same_line()
         imgui.text_disabled("|")
@@ -1082,7 +1142,7 @@ class NRSC5GUI:
                 else:
                     self.focus_map_viewer = True
         if imgui.is_item_hovered():
-            imgui.set_tooltip("Weather and Traffic Map Viewer")
+            show_tooltip("Weather and Traffic Map Viewer")
 
         imgui.same_line()
         if imgui.button(f"{icons_fontawesome_6.ICON_FA_CLOCK_ROTATE_LEFT}##btn_track_log", imgui.ImVec2(btn_w, btn_h)):
@@ -1091,13 +1151,13 @@ class NRSC5GUI:
             else:
                 self.focus_track_log = True
         if imgui.is_item_hovered():
-            imgui.set_tooltip("Recently Played Tracks")
+            show_tooltip("Recently Played Tracks")
 
         imgui.same_line()
         if imgui.button(f"{icons_fontawesome_6.ICON_FA_CIRCLE_INFO}##about", imgui.ImVec2(btn_w, btn_h)):
             self.open_about_modal = True
         if imgui.is_item_hovered():
-            imgui.set_tooltip("About")
+            show_tooltip("About")
 
         imgui.separator()
 
@@ -1171,7 +1231,7 @@ class NRSC5GUI:
                 else:
                     imgui.text(slogan)
                 if imgui.is_item_hovered():
-                    imgui.set_tooltip(slogan)
+                    show_tooltip(slogan)
 
             imgui.table_next_row()
             imgui.table_next_column()
@@ -1179,7 +1239,7 @@ class NRSC5GUI:
             imgui.table_next_column()
             imgui.text(f"{info['bitrate']:3.1f} kbps" if self.playing else "")
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Audio Bit Rate")
+                show_tooltip("Audio Bit Rate")
 
             imgui.end_table()
 
@@ -1198,11 +1258,11 @@ class NRSC5GUI:
             imgui.table_next_column()
             imgui.text(f"{info['mer'][0]:1.2f} dB" if self.playing else "")
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Modulation Error Ratio (Lower)")
+                show_tooltip("Modulation Error Ratio (Lower)")
             imgui.table_next_column()
             imgui.text(f"{info['mer'][1]:1.2f} dB" if self.playing else "")
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Modulation Error Ratio (Upper)")
+                show_tooltip("Modulation Error Ratio (Upper)")
 
             imgui.table_next_row()
             imgui.table_next_column()
@@ -1210,11 +1270,11 @@ class NRSC5GUI:
             imgui.table_next_column()
             imgui.text(f"{ber[0]:1.3f}% (Now)" if self.playing else "")
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Bit Error Rate")
+                show_tooltip("Bit Error Rate")
             imgui.table_next_column()
             imgui.text(f"{ber[1]:1.3f}% (Avg)" if self.playing else "")
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Bit Error Rate (Average)")
+                show_tooltip("Bit Error Rate (Average)")
 
             imgui.table_next_row()
             imgui.table_next_column()
@@ -1222,11 +1282,11 @@ class NRSC5GUI:
             imgui.table_next_column()
             imgui.text(f"{ber[2]:1.3f}% (Min)" if self.playing else "")
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Bit Error Rate (Minimum)")
+                show_tooltip("Bit Error Rate (Minimum)")
             imgui.table_next_column()
             imgui.text(f"{ber[3]:1.3f}% (Max)" if self.playing else "")
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Bit Error Rate (Maximum)")
+                show_tooltip("Bit Error Rate (Maximum)")
 
             imgui.end_table()
 
@@ -1251,14 +1311,14 @@ class NRSC5GUI:
                 self.gain = new_gain
             imgui.end_disabled()
             if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
-                imgui.set_tooltip("RF Gain (dBm)")
+                show_tooltip("RF Gain (dBm)")
 
             imgui.table_next_column()
             imgui.begin_disabled(self.playing)
             _, self.auto_gain = imgui.checkbox("Auto", self.auto_gain)
             imgui.end_disabled()
             if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
-                imgui.set_tooltip("Automatic Gain")
+                show_tooltip("Automatic Gain")
 
             # PPM Error
             imgui.table_next_row()
@@ -1270,7 +1330,7 @@ class NRSC5GUI:
             _, self.ppm_error = self.spin_int("##ppm", self.ppm_error, 1, 10, -1000, 1000, width=immapp.em_size(7.5))
             imgui.end_disabled()
             if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
-                imgui.set_tooltip("Crystal Error Correction (PPM)")
+                show_tooltip("Crystal Error Correction (PPM)")
             imgui.table_next_column()
             imgui.align_text_to_frame_padding()
             imgui.text("PPM")
@@ -1285,7 +1345,7 @@ class NRSC5GUI:
             _, self.rtl_device = self.spin_int("##rtl", self.rtl_device, 1, 16, 0, 255, width=immapp.em_size(7.5))
             imgui.end_disabled()
             if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
-                imgui.set_tooltip("RTL-SDR Device Number (Default = 0)")
+                show_tooltip("RTL-SDR Device Number (Default = 0)")
 
             imgui.end_table()
 
@@ -1336,7 +1396,7 @@ class NRSC5GUI:
                     if imgui.is_mouse_double_clicked(0) and not is_editing:
                         to_play = station_id
 
-                if imgui.begin_popup_context_item(f"bm_ctx_{station_id}"):
+                if begin_viewport_context_popup(f"bm_ctx_{station_id}"):
                     self.selected_bookmark = station_id
                     if imgui.menu_item_simple("Play"):
                         to_play = station_id
@@ -1456,18 +1516,18 @@ class NRSC5GUI:
             imgui.table_next_column()
             imgui.text(info["callsign"] if self.playing else "")
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Station Callsign")
+                show_tooltip("Station Callsign")
 
             imgui.table_next_column()
             imgui.text(f"{info['bitrate']:3.1f} kbps" if self.playing else "")
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Current Bitrate")
+                show_tooltip("Current Bitrate")
 
             imgui.table_next_column()
             if self.playing and self.auto_gain:
                 imgui.text(f"{info['gain']:2.1f}dB")
                 if imgui.is_item_hovered():
-                    imgui.set_tooltip("Automatic Gain")
+                    show_tooltip("Automatic Gain")
 
             imgui.table_next_column()
             if self.playing:
@@ -1478,7 +1538,7 @@ class NRSC5GUI:
                     imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + col_w - txt_w)
                 imgui.text(err_txt)
                 if imgui.is_item_hovered():
-                    imgui.set_tooltip("Average Error Rate")
+                    show_tooltip("Average Error Rate")
 
             imgui.end_table()
 
@@ -1547,14 +1607,14 @@ class NRSC5GUI:
                     self.viewer_dirty = True
                     self.last_anim_time = time.monotonic()
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Display Weather Radar")
+                show_tooltip("Display Weather Radar")
 
             if imgui.radio_button("Traffic Map", mode == 0):
                 with self.lock:
                     self.map_data["viewer_config"]["mode"] = 0
                     self.viewer_dirty = True
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Display Traffic Map")
+                show_tooltip("Display Traffic Map")
 
             changed_scale, new_scale = imgui.checkbox("Scale Radar", scale)
             if changed_scale:
@@ -1562,7 +1622,7 @@ class NRSC5GUI:
                     self.map_data["viewer_config"]["scale"] = new_scale
                     self.viewer_dirty = True
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Scale radar to 600x600 px")
+                show_tooltip("Scale radar to 600x600 px")
 
             changed_anim, new_anim = imgui.checkbox("Animate Radar", animate)
             if changed_anim:
@@ -1574,7 +1634,7 @@ class NRSC5GUI:
                         self.last_anim_time = time.monotonic()
                     self.viewer_dirty = True
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Play the animated radar")
+                show_tooltip("Play the animated radar")
 
             imgui.separator()
             imgui.text("Animation Speed")
@@ -1586,7 +1646,7 @@ class NRSC5GUI:
                 with self.lock:
                     self.map_data["viewer_config"]["animation_speed"] = new_spd
             if imgui.is_item_hovered():
-                imgui.set_tooltip("Time between frames (seconds)")
+                show_tooltip("Time between frames (seconds)")
 
             if mode == 1 and self.radar_key_texture is not None:
                 key_w = float(self.radar_key_texture.width)
@@ -1697,10 +1757,12 @@ class NRSC5GUI:
             if imgui.button(f"rolling {play_log.format_retention(cur_hours)}##log_retention"):
                 imgui.open_popup("track_log_retention_popup")
             if imgui.is_item_hovered():
-                imgui.set_tooltip(
+                show_tooltip(
                     "How far back the log keeps entries before pruning them.\n"
                     "Capped at 5,000 entries regardless of window."
                 )
+            if imgui.is_popup_open("track_log_retention_popup"):
+                imgui.set_next_window_viewport(imgui.get_window_viewport().id_)
             if imgui.begin_popup("track_log_retention_popup"):
                 imgui.text_disabled("Rolling window")
                 imgui.separator()
@@ -1724,7 +1786,7 @@ class NRSC5GUI:
                 )
             imgui.end_disabled()
             if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
-                imgui.set_tooltip("Export current station's track history to CSV")
+                show_tooltip("Export current station's track history to CSV")
 
             imgui.same_line()
             imgui.begin_disabled(play_count == 0)
@@ -1737,7 +1799,7 @@ class NRSC5GUI:
                 self.track_log_status_time = time.monotonic()
             imgui.end_disabled()
             if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
-                imgui.set_tooltip("Clear logged tracks for the current station")
+                show_tooltip("Clear logged tracks for the current station")
 
             if self.track_log_status:
                 if time.monotonic() - self.track_log_status_time > 5.0:
@@ -1792,8 +1854,8 @@ class NRSC5GUI:
                 imgui.table_next_column()
                 imgui.selectable(f"{play_log.fmt_local_hhmm(entry.ts_millis)}##tl_{idx}", False, sel_flags)
                 if imgui.is_item_hovered():
-                    imgui.set_tooltip(play_log.fmt_local_datetime(entry.ts_millis))
-                if imgui.begin_popup_context_item(f"tl_ctx_{idx}"):
+                    show_tooltip(play_log.fmt_local_datetime(entry.ts_millis))
+                if begin_viewport_context_popup(f"tl_ctx_{idx}"):
                     if imgui.menu_item_simple("Copy \"Artist - Title\""):
                         imgui.set_clipboard_text(f"{entry.artist} - {entry.title}")
                     imgui.end_popup()
@@ -1848,7 +1910,7 @@ class NRSC5GUI:
                 imgui.table_next_row()
                 imgui.table_next_column()
                 imgui.selectable(f"{grp['plays']}##top_{idx}", False, sel_flags)
-                if imgui.begin_popup_context_item(f"top_ctx_{idx}"):
+                if begin_viewport_context_popup(f"top_ctx_{idx}"):
                     if imgui.menu_item_simple("Copy \"Artist - Title\""):
                         imgui.set_clipboard_text(f"{grp['artist']} - {grp['title']}")
                     imgui.end_popup()
@@ -1859,7 +1921,7 @@ class NRSC5GUI:
                 imgui.table_next_column()
                 imgui.text_unformatted(play_log.fmt_local_hhmm(grp["last_ts"]))
                 if imgui.is_item_hovered():
-                    imgui.set_tooltip(play_log.fmt_local_datetime(grp["last_ts"]))
+                    show_tooltip(play_log.fmt_local_datetime(grp["last_ts"]))
 
             imgui.end_table()
 
@@ -1868,6 +1930,8 @@ class NRSC5GUI:
             imgui.open_popup("About NRSC5 GUI")
             self.open_about_modal = False
 
+        if imgui.is_popup_open("About NRSC5 GUI"):
+            imgui.set_next_window_viewport(imgui.get_window_viewport().id_)
         flags = imgui.WindowFlags_.always_auto_resize | imgui.WindowFlags_.no_saved_settings
         opened, visible = imgui.begin_popup_modal("About NRSC5 GUI", True, flags)
         if opened:
@@ -1910,6 +1974,8 @@ class NRSC5GUI:
             imgui.open_popup("Error")
             self.open_error_modal = False
 
+        if imgui.is_popup_open("Error"):
+            imgui.set_next_window_viewport(imgui.get_window_viewport().id_)
         flags = imgui.WindowFlags_.always_auto_resize | imgui.WindowFlags_.no_saved_settings
         opened, visible = imgui.begin_popup_modal("Error", True, flags)
         if opened:
