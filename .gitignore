@@ -2,5 +2,6 @@ __pycache__
 /aas/
 /map/
 /config.json
+/imgui.ini
 /play_log.json
 /station_logos.json
