@@ -67,6 +67,51 @@ def pack_station_id(frequency, stream):
     return int((frequency + 0.005) * 100) + int(stream)
 
 
+def compute_fit_size(src_w, src_h, max_w, max_h, allow_upscale=False):
+    if src_w <= 0.0 or src_h <= 0.0 or max_w <= 0.0 or max_h <= 0.0:
+        return 1.0, 1.0
+    scale = min(max_w / src_w, max_h / src_h)
+    if not allow_upscale:
+        scale = min(1.0, scale)
+    return max(1.0, src_w * scale), max(1.0, src_h * scale)
+
+
+def compute_map_viewer_layout(avail_w, avail_h, em, spacing_x, spacing_y):
+    avail_w = max(1.0, float(avail_w))
+    avail_h = max(1.0, float(avail_h))
+    em = max(1.0, float(em))
+
+    settings_ideal_w = 13.5 * em
+    settings_min_w = 10.5 * em
+    stacked = avail_w < 21.0 * em or (avail_w < 25.0 * em and avail_h > avail_w * 1.15)
+
+    if stacked:
+        ideal_settings_h = 13.0 * em
+        map_h = max(avail_h * 0.52, avail_h - ideal_settings_h - spacing_y)
+        map_h = min(map_h, max(1.0, avail_h - spacing_y - 1.0))
+        settings_h = max(1.0, avail_h - map_h - spacing_y)
+        return {
+            "stacked": True,
+            "map_w": avail_w,
+            "map_h": map_h,
+            "settings_w": avail_w,
+            "settings_h": settings_h,
+            "settings_horizontal_key": avail_w >= 14.5 * em,
+        }
+
+    settings_w = min(settings_ideal_w, max(settings_min_w, avail_w * 0.36))
+    settings_w = min(settings_w, max(1.0, avail_w - spacing_x - 1.0))
+    map_w = max(1.0, avail_w - settings_w - spacing_x)
+    return {
+        "stacked": False,
+        "map_w": map_w,
+        "map_h": avail_h,
+        "settings_w": settings_w,
+        "settings_h": avail_h,
+        "settings_horizontal_key": False,
+    }
+
+
 def compute_tooltip_pos(mouse_x, mouse_y, tip_w, tip_h, vp_x, vp_y, vp_w, vp_h, margin=4.0):
     min_x = vp_x + margin
     min_y = vp_y + margin
@@ -1655,7 +1700,12 @@ class NRSC5GUI:
             imgui.set_next_window_focus()
             self.focus_map_viewer = False
 
-        flags = imgui.WindowFlags_.no_docking | imgui.WindowFlags_.no_collapse | imgui.WindowFlags_.no_resize
+        flags = (
+            imgui.WindowFlags_.no_docking
+            | imgui.WindowFlags_.no_collapse
+            | imgui.WindowFlags_.no_resize
+            | imgui.WindowFlags_.no_title_bar
+        )
         expanded, still_open = imgui.begin("Map Viewer", True, flags)
         if expanded:
             vp = imgui.get_window_viewport()
@@ -1672,97 +1722,101 @@ class NRSC5GUI:
             with self.lock:
                 self.map_data["viewer_config"]["window_pos"] = [int(cur_pos.x), int(cur_pos.y)]
                 self.map_data["viewer_config"]["window_size"] = [int(cur_size.x), int(cur_size.y)]
-
-            settings_w = immapp.em_size(13.5)
-            avail = imgui.get_content_region_avail()
-            map_w = max(200.0, avail.x - settings_w - imgui.get_style().item_spacing.x)
-
-            # Left: Map Image pane
-            imgui.begin_child("map_viewer_pane", imgui.ImVec2(map_w, 0.0), imgui.ChildFlags_.borders, imgui.WindowFlags_.horizontal_scrollbar)
-            if self.viewer_texture is not None:
-                tex_w = float(self.viewer_texture.width)
-                tex_h = float(self.viewer_texture.height)
-                child_avail = imgui.get_content_region_avail()
-                if child_avail.x > tex_w:
-                    imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + (child_avail.x - tex_w) * 0.5)
-                if child_avail.y > tex_h:
-                    imgui.set_cursor_pos_y(imgui.get_cursor_pos_y() + (child_avail.y - tex_h) * 0.5)
-                imgui.image(imgui.ImTextureRef(self.viewer_texture.texture_id()), imgui.ImVec2(tex_w, tex_h))
-            else:
-                msg = "No map image available"
-                sz = imgui.calc_text_size(msg)
-                child_avail = imgui.get_content_region_avail()
-                imgui.set_cursor_pos(imgui.ImVec2(max(0.0, (child_avail.x - sz.x) * 0.5), max(0.0, (child_avail.y - sz.y) * 0.5)))
-                imgui.text_disabled(msg)
-            imgui.end_child()
-
-            imgui.same_line()
-
-            # Right: Settings pane
-            imgui.begin_child("map_settings_pane", imgui.ImVec2(settings_w, 0.0), imgui.ChildFlags_.borders)
-            imgui.separator_text("Settings")
-
-            with self.lock:
                 mode = self.map_data["viewer_config"]["mode"]
                 scale = self.map_data["viewer_config"]["scale"]
                 animate = self.map_data["viewer_config"]["animate"]
                 speed = self.map_data["viewer_config"]["animation_speed"]
 
-            if imgui.radio_button("Weather Radar", mode == 1):
-                with self.lock:
-                    self.map_data["viewer_config"]["mode"] = 1
-                    self.viewer_dirty = True
-                    self.last_anim_time = time.monotonic()
-            if imgui.is_item_hovered():
-                show_tooltip("Display Weather Radar")
+            style = imgui.get_style()
+            avail = imgui.get_content_region_avail()
+            layout = compute_map_viewer_layout(
+                avail.x, avail.y, immapp.em_size(1.0), style.item_spacing.x, style.item_spacing.y
+            )
+            stacked = layout["stacked"]
 
-            if imgui.radio_button("Traffic Map", mode == 0):
-                with self.lock:
-                    self.map_data["viewer_config"]["mode"] = 0
-                    self.viewer_dirty = True
-            if imgui.is_item_hovered():
-                show_tooltip("Display Traffic Map")
+            # Map Image pane (left when side-by-side, top when stacked)
+            map_pane_size = imgui.ImVec2(0.0, layout["map_h"]) if stacked else imgui.ImVec2(layout["map_w"], 0.0)
+            fit_map = (mode == 0) or scale
+            map_pane_flags = imgui.WindowFlags_.none if fit_map else imgui.WindowFlags_.horizontal_scrollbar
+            imgui.begin_child("map_viewer_pane", map_pane_size, imgui.ChildFlags_.borders, map_pane_flags)
+            if self.viewer_texture is not None:
+                tex_w = float(self.viewer_texture.width)
+                tex_h = float(self.viewer_texture.height)
+                child_avail = imgui.get_content_region_avail()
+                if fit_map:
+                    draw_w, draw_h = compute_fit_size(tex_w, tex_h, child_avail.x, child_avail.y)
+                else:
+                    draw_w, draw_h = tex_w, tex_h
+                if child_avail.x > draw_w:
+                    imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + (child_avail.x - draw_w) * 0.5)
+                if child_avail.y > draw_h:
+                    imgui.set_cursor_pos_y(imgui.get_cursor_pos_y() + (child_avail.y - draw_h) * 0.5)
+                imgui.image(imgui.ImTextureRef(self.viewer_texture.texture_id()), imgui.ImVec2(draw_w, draw_h))
+            else:
+                msg = "No map image available"
+                child_avail = imgui.get_content_region_avail()
+                sz = imgui.calc_text_size(msg)
+                if sz.x <= child_avail.x:
+                    imgui.set_cursor_pos(
+                        imgui.ImVec2(max(0.0, (child_avail.x - sz.x) * 0.5), max(0.0, (child_avail.y - sz.y) * 0.5))
+                    )
+                    imgui.text_disabled(msg)
+                else:
+                    imgui.push_style_color(imgui.Col_.text, style.color_(imgui.Col_.text_disabled))
+                    imgui.text_wrapped(msg)
+                    imgui.pop_style_color()
+            imgui.end_child()
 
-            changed_scale, new_scale = imgui.checkbox("Scale Radar", scale)
-            if changed_scale:
-                with self.lock:
-                    self.map_data["viewer_config"]["scale"] = new_scale
-                    self.viewer_dirty = True
-            if imgui.is_item_hovered():
-                show_tooltip("Scale radar to 600x600 px")
+            if not stacked:
+                imgui.same_line()
 
-            changed_anim, new_anim = imgui.checkbox("Animate Radar", animate)
-            if changed_anim:
-                with self.lock:
-                    self.map_data["viewer_config"]["animate"] = new_anim
-                    if not new_anim:
-                        self.map_index = max(0, len(self.weather_maps) - 1)
-                    else:
-                        self.last_anim_time = time.monotonic()
-                    self.viewer_dirty = True
-            if imgui.is_item_hovered():
-                show_tooltip("Play the animated radar")
+            # Settings pane (right when side-by-side, bottom when stacked)
+            settings_pane_size = imgui.ImVec2(0.0, 0.0) if stacked else imgui.ImVec2(layout["settings_w"], 0.0)
+            imgui.begin_child("map_settings_pane", settings_pane_size, imgui.ChildFlags_.borders)
+            imgui.separator_text("Settings")
 
-            imgui.separator()
-            imgui.text("Animation Speed")
-            committed_spd, new_spd = self.spin_float("##anim_speed", speed, 0.05, 0.25, 0.10, 2.00, "%.2f", width=immapp.em_size(9.5))
-            if committed_spd:
-                with self.lock:
-                    self.map_data["viewer_config"]["animation_speed"] = new_spd
-            elif new_spd != speed:
-                with self.lock:
-                    self.map_data["viewer_config"]["animation_speed"] = new_spd
-            if imgui.is_item_hovered():
-                show_tooltip("Time between frames (seconds)")
+            use_split_key = (
+                stacked
+                and layout["settings_horizontal_key"]
+                and mode == 1
+                and self.radar_key_texture is not None
+            )
+            if use_split_key:
+                key_col_w = min(immapp.em_size(5.5), max(immapp.em_size(3.5), imgui.get_content_region_avail().x * 0.34))
+                table_open = imgui.begin_table("map_settings_split", 2, imgui.TableFlags_.sizing_fixed_fit)
+                if table_open:
+                    imgui.table_setup_column("Ctrl", imgui.TableColumnFlags_.width_stretch)
+                    imgui.table_setup_column("Key", imgui.TableColumnFlags_.width_fixed, key_col_w)
+                    imgui.table_next_row()
+                    imgui.table_next_column()
+                    ctrl_start_y = imgui.get_cursor_pos_y()
+            else:
+                table_open = False
 
-            if mode == 1 and self.radar_key_texture is not None:
-                key_w = float(self.radar_key_texture.width)
-                key_h = float(self.radar_key_texture.height)
+            self._render_map_viewer_controls(mode, scale, animate, speed)
+
+            if use_split_key and table_open:
+                ctrl_h = max(immapp.em_size(6.0), imgui.get_cursor_pos_y() - ctrl_start_y)
+                imgui.table_next_column()
+                avail_k = imgui.get_content_region_avail()
+                key_w, key_h = compute_fit_size(
+                    float(self.radar_key_texture.width),
+                    float(self.radar_key_texture.height),
+                    max(1.0, avail_k.x),
+                    ctrl_h,
+                )
+                if ctrl_h > key_h:
+                    imgui.set_cursor_pos_y(imgui.get_cursor_pos_y() + (ctrl_h - key_h) * 0.5)
+                imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(0.0, (avail_k.x - key_w) * 0.5))
+                imgui.image(imgui.ImTextureRef(self.radar_key_texture.texture_id()), imgui.ImVec2(key_w, key_h))
+                imgui.end_table()
+            elif mode == 1 and self.radar_key_texture is not None:
+                src_w = float(self.radar_key_texture.width)
+                src_h = float(self.radar_key_texture.height)
                 avail_s = imgui.get_content_region_avail()
-                if key_w > avail_s.x and avail_s.x > 10:
-                    ratio = avail_s.x / key_w
-                    key_w *= ratio
-                    key_h *= ratio
+                min_readable_h = min(src_h, immapp.em_size(6.0))
+                target_h = max(min_readable_h, avail_s.y) if avail_s.y > 0.0 else min_readable_h
+                key_w, key_h = compute_fit_size(src_w, src_h, max(1.0, avail_s.x), target_h)
                 if avail_s.y > key_h + 8.0:
                     imgui.set_cursor_pos_y(imgui.get_cursor_pos_y() + avail_s.y - key_h)
                 imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(0.0, (avail_s.x - key_w) * 0.5))
@@ -1773,6 +1827,55 @@ class NRSC5GUI:
         imgui.end()
         if not still_open:
             self.show_map_viewer = False
+
+    def _render_map_viewer_controls(self, mode, scale, animate, speed):
+        if imgui.radio_button("Weather Radar", mode == 1):
+            with self.lock:
+                self.map_data["viewer_config"]["mode"] = 1
+                self.viewer_dirty = True
+                self.last_anim_time = time.monotonic()
+        if imgui.is_item_hovered():
+            show_tooltip("Display Weather Radar")
+
+        if imgui.radio_button("Traffic Map", mode == 0):
+            with self.lock:
+                self.map_data["viewer_config"]["mode"] = 0
+                self.viewer_dirty = True
+        if imgui.is_item_hovered():
+            show_tooltip("Display Traffic Map")
+
+        changed_scale, new_scale = imgui.checkbox("Scale Radar", scale)
+        if changed_scale:
+            with self.lock:
+                self.map_data["viewer_config"]["scale"] = new_scale
+                self.viewer_dirty = True
+        if imgui.is_item_hovered():
+            show_tooltip("Scale radar to fit window (max 600x600 px)")
+
+        changed_anim, new_anim = imgui.checkbox("Animate Radar", animate)
+        if changed_anim:
+            with self.lock:
+                self.map_data["viewer_config"]["animate"] = new_anim
+                if not new_anim:
+                    self.map_index = max(0, len(self.weather_maps) - 1)
+                else:
+                    self.last_anim_time = time.monotonic()
+                self.viewer_dirty = True
+        if imgui.is_item_hovered():
+            show_tooltip("Play the animated radar")
+
+        imgui.separator()
+        imgui.text("Animation Speed")
+        spin_w = min(immapp.em_size(9.5), max(immapp.em_size(5.0), imgui.get_content_region_avail().x))
+        committed_spd, new_spd = self.spin_float("##anim_speed", speed, 0.05, 0.25, 0.10, 2.00, "%.2f", width=spin_w)
+        if committed_spd:
+            with self.lock:
+                self.map_data["viewer_config"]["animation_speed"] = new_spd
+        elif new_spd != speed:
+            with self.lock:
+                self.map_data["viewer_config"]["animation_speed"] = new_spd
+        if imgui.is_item_hovered():
+            show_tooltip("Time between frames (seconds)")
 
     def current_station_display(self):
         freq = round(float(self.frequency), 1)
@@ -1812,7 +1915,12 @@ class NRSC5GUI:
             imgui.set_next_window_focus()
             self.focus_track_log = False
 
-        flags = imgui.WindowFlags_.no_docking | imgui.WindowFlags_.no_collapse | imgui.WindowFlags_.no_resize
+        flags = (
+            imgui.WindowFlags_.no_docking
+            | imgui.WindowFlags_.no_collapse
+            | imgui.WindowFlags_.no_resize
+            | imgui.WindowFlags_.no_title_bar
+        )
         expanded, still_open = imgui.begin("Track History", True, flags)
         if expanded:
             vp = imgui.get_window_viewport()
@@ -2048,8 +2156,12 @@ class NRSC5GUI:
 
         if imgui.is_popup_open("About NRSC5 GUI"):
             imgui.set_next_window_viewport(imgui.get_window_viewport().id_)
-        flags = imgui.WindowFlags_.always_auto_resize | imgui.WindowFlags_.no_saved_settings
-        opened, visible = imgui.begin_popup_modal("About NRSC5 GUI", True, flags)
+        flags = (
+            imgui.WindowFlags_.always_auto_resize
+            | imgui.WindowFlags_.no_saved_settings
+            | imgui.WindowFlags_.no_title_bar
+        )
+        opened, _ = imgui.begin_popup_modal("About NRSC5 GUI", None, flags)
         if opened:
             if self.logo_texture is not None:
                 avail_w = imgui.get_content_region_avail().x
@@ -2081,7 +2193,7 @@ class NRSC5GUI:
             imgui.end_child()
 
             imgui.spacing()
-            if imgui.button("Close", imgui.ImVec2(100, 0)) or not visible:
+            if imgui.button("Close", imgui.ImVec2(100, 0)) or imgui.is_key_pressed(imgui.Key.escape):
                 imgui.close_current_popup()
             imgui.end_popup()
 
@@ -2092,12 +2204,17 @@ class NRSC5GUI:
 
         if imgui.is_popup_open("Error"):
             imgui.set_next_window_viewport(imgui.get_window_viewport().id_)
-        flags = imgui.WindowFlags_.always_auto_resize | imgui.WindowFlags_.no_saved_settings
-        opened, visible = imgui.begin_popup_modal("Error", True, flags)
+        flags = (
+            imgui.WindowFlags_.always_auto_resize
+            | imgui.WindowFlags_.no_saved_settings
+            | imgui.WindowFlags_.no_title_bar
+        )
+        opened, _ = imgui.begin_popup_modal("Error", None, flags)
         if opened:
+            imgui.separator_text("Error")
             imgui.text_wrapped(self.error_message)
             imgui.spacing()
-            if imgui.button("OK", imgui.ImVec2(100, 0)) or not visible:
+            if imgui.button("OK", imgui.ImVec2(100, 0)) or imgui.is_key_pressed(imgui.Key.escape):
                 imgui.close_current_popup()
             imgui.end_popup()
 
