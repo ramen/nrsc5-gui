@@ -243,5 +243,91 @@ class PopupTitlebarTests(unittest.TestCase):
             imgui.destroy_context(ctx)
 
 
+class ToolbarPopupToggleTests(unittest.TestCase):
+    def _make_gui(self):
+        gui = nrsc5_gui.NRSC5GUI.__new__(nrsc5_gui.NRSC5GUI)
+        gui.playing = False
+        gui.bookmarked = False
+        gui.active_tab = 0
+        gui.selected_bookmark = None
+        gui.icon_weather_texture = None
+        gui.show_map_viewer = False
+        gui.focus_map_viewer = False
+        gui.viewer_dirty = False
+        gui.last_anim_time = 0.0
+        gui.show_track_log = False
+        gui.focus_track_log = False
+        gui.open_about_modal = False
+        return gui
+
+    def test_clicking_toolbar_buttons_toggles_popups_open_and_closed(self):
+        ctx = imgui.create_context()
+        try:
+            io = imgui.get_io()
+            io.display_size = imgui.ImVec2(800, 600)
+            io.backend_flags |= int(imgui.BackendFlags_.renderer_has_textures)
+            gui = self._make_gui()
+
+            btn_centers = {}
+            orig_button = nrsc5_gui.imgui.button
+
+            def tracking_button(label, *args, **kwargs):
+                res = orig_button(label, *args, **kwargs)
+                rmin = imgui.get_item_rect_min()
+                rmax = imgui.get_item_rect_max()
+                btn_centers[label] = ((rmin.x + rmax.x) * 0.5, (rmin.y + rmax.y) * 0.5)
+                return res
+
+            def step(mouse_pos=None, mouse_down=False):
+                if mouse_pos is not None:
+                    io.add_mouse_pos_event(mouse_pos[0], mouse_pos[1])
+                io.add_mouse_button_event(0, mouse_down)
+                imgui.new_frame()
+                imgui.set_next_window_pos(imgui.ImVec2(0, 0))
+                imgui.set_next_window_size(imgui.ImVec2(800, 600))
+                imgui.begin("Main")
+                gui.render_toolbar()
+                imgui.end()
+                imgui.render()
+
+            with mock.patch.object(nrsc5_gui.imgui, "button", side_effect=tracking_button):
+                step()
+                map_key = next(k for k in btn_centers if k.endswith("##btn_map"))
+                log_key = next(k for k in btn_centers if k.endswith("##btn_track_log"))
+
+                # Click Map Viewer button -> opens
+                step(btn_centers[map_key], True)
+                step(btn_centers[map_key], False)
+                self.assertTrue(gui.show_map_viewer)
+                self.assertTrue(gui.viewer_dirty)
+
+                # Click Map Viewer button again -> closes
+                step(btn_centers[map_key], True)
+                step(btn_centers[map_key], False)
+                self.assertFalse(gui.show_map_viewer)
+                self.assertFalse(gui.focus_map_viewer)
+
+                # Click Track History button -> opens
+                step(btn_centers[log_key], True)
+                step(btn_centers[log_key], False)
+                self.assertTrue(gui.show_track_log)
+
+                # Click Track History button again -> closes
+                step(btn_centers[log_key], True)
+                step(btn_centers[log_key], False)
+                self.assertFalse(gui.show_track_log)
+                self.assertFalse(gui.focus_track_log)
+
+            # Also verify the image_button branch for Map Viewer toggles open/closed
+            gui.icon_weather_texture = SimpleNamespace(texture_id=lambda: 1)
+            with mock.patch.object(nrsc5_gui.imgui, "image_button", side_effect=[True, True]):
+                step()
+                self.assertTrue(gui.show_map_viewer)
+                step()
+                self.assertFalse(gui.show_map_viewer)
+        finally:
+            imgui.destroy_context(ctx)
+
+
 if __name__ == "__main__":
     unittest.main()

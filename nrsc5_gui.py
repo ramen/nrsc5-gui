@@ -1221,6 +1221,22 @@ class NRSC5GUI:
             return bool(self.playing and self.bookmarked)
         return self.selected_bookmark is not None
 
+    def toggle_map_viewer(self):
+        if self.show_map_viewer:
+            self.show_map_viewer = False
+            self.focus_map_viewer = False
+        else:
+            self.show_map_viewer = True
+            self.viewer_dirty = True
+            self.last_anim_time = time.monotonic()
+
+    def toggle_track_log(self):
+        if self.show_track_log:
+            self.show_track_log = False
+            self.focus_track_log = False
+        else:
+            self.show_track_log = True
+
     # ------------------------------------------------------------------
     # Rendering
     # ------------------------------------------------------------------
@@ -1270,29 +1286,16 @@ class NRSC5GUI:
         if self.icon_weather_texture is not None:
             icon_sz = max(16.0, btn_h - 8.0)
             if imgui.image_button("##btn_map", imgui.ImTextureRef(self.icon_weather_texture.texture_id()), imgui.ImVec2(icon_sz, icon_sz)):
-                if not self.show_map_viewer:
-                    self.show_map_viewer = True
-                    self.viewer_dirty = True
-                    self.last_anim_time = time.monotonic()
-                else:
-                    self.focus_map_viewer = True
+                self.toggle_map_viewer()
         else:
             if imgui.button(f"{icons_fontawesome_6.ICON_FA_MAP}##btn_map", imgui.ImVec2(btn_w, btn_h)):
-                if not self.show_map_viewer:
-                    self.show_map_viewer = True
-                    self.viewer_dirty = True
-                    self.last_anim_time = time.monotonic()
-                else:
-                    self.focus_map_viewer = True
+                self.toggle_map_viewer()
         if imgui.is_item_hovered():
             show_tooltip("Weather and Traffic Map Viewer")
 
         imgui.same_line()
         if imgui.button(f"{icons_fontawesome_6.ICON_FA_CLOCK_ROTATE_LEFT}##btn_track_log", imgui.ImVec2(btn_w, btn_h)):
-            if not self.show_track_log:
-                self.show_track_log = True
-            else:
-                self.focus_track_log = True
+            self.toggle_track_log()
         if imgui.is_item_hovered():
             show_tooltip("Recently Played Tracks")
 
