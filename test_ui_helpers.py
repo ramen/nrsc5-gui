@@ -329,5 +329,256 @@ class ToolbarPopupToggleTests(unittest.TestCase):
             imgui.destroy_context(ctx)
 
 
+class TuningBarSpinTests(unittest.TestCase):
+    def _make_gui(self):
+        gui = nrsc5_gui.NRSC5GUI.__new__(nrsc5_gui.NRSC5GUI)
+        gui.lock = nrsc5_gui.threading.RLock()
+        gui.audio_cond = nrsc5_gui.threading.Condition()
+        gui.audio_buffer = nrsc5_gui.collections.deque([b"old"])
+        gui.audio_buffering = False
+        gui.playing = True
+        gui.frequency = 88.1
+        gui.stream = 1
+        gui.stream_num = 0
+        gui.station_str = "88.1"
+        gui.station_logos = {"88.1": ["", "", "", ""]}
+        gui.aas_dir = None
+        gui.bookmarks = []
+        gui.bookmarked = False
+        gui.last_xhdr = "x"
+        gui.xhdr_changed = True
+        gui.last_image = ""
+        gui.pending_cover_path = ""
+        gui.cover_texture_clear = False
+        gui.stream_info = {
+            "title": "Song",
+            "album": "Album",
+            "artist": "Artist",
+            "cover": "c.jpg",
+            "logo": "l.png",
+            "bitrate": 48.0,
+        }
+        return gui
+
+    def test_clicking_stream_plus_minus_immediately_switches_stream(self):
+        ctx = imgui.create_context()
+        try:
+            io = imgui.get_io()
+            io.display_size = imgui.ImVec2(800, 600)
+            io.backend_flags |= int(imgui.BackendFlags_.renderer_has_textures)
+            io.delta_time = 0.016
+            gui = self._make_gui()
+
+            rects = {}
+            orig_input_int = nrsc5_gui.imgui.input_int
+
+            def tracking_input_int(label, *args, **kwargs):
+                res = orig_input_int(label, *args, **kwargs)
+                rects[label] = (imgui.get_item_rect_min(), imgui.get_item_rect_max())
+                return res
+
+            def step(mouse_pos=None, mouse_down=False):
+                if mouse_pos is not None:
+                    io.add_mouse_pos_event(mouse_pos[0], mouse_pos[1])
+                io.add_mouse_button_event(0, mouse_down)
+                imgui.new_frame()
+                imgui.set_next_window_pos(imgui.ImVec2(0, 0))
+                imgui.set_next_window_size(imgui.ImVec2(800, 600))
+                imgui.begin("Main")
+                gui.render_tuning_bar()
+                imgui.end()
+                imgui.render()
+
+            with mock.patch.object(nrsc5_gui.imgui, "input_int", side_effect=tracking_input_int), \
+                 mock.patch.object(gui, "on_stream_changed", wraps=gui.on_stream_changed) as on_changed:
+                step()
+                rmin, rmax = rects["##stream"]
+                fh = rmax.y - rmin.y
+                cy = (rmin.y + rmax.y) * 0.5
+                plus_pos = (rmax.x - fh * 0.5, cy)
+                minus_pos = (rmax.x - fh * 1.5 - 4.0, cy)
+
+                # Clicking + immediately updates stream & stream_num on mouse down
+                step(plus_pos, True)
+                self.assertEqual(gui.stream, 2)
+                self.assertEqual(gui.stream_num, 1)
+                self.assertEqual(on_changed.call_count, 1)
+                self.assertEqual(len(gui.audio_buffer), 0)
+                self.assertTrue(gui.audio_buffering)
+
+                # Releasing + does not re-trigger on_stream_changed
+                step(plus_pos, False)
+                self.assertEqual(gui.stream, 2)
+                self.assertEqual(on_changed.call_count, 1)
+
+                # Clicking - switches back to stream 1
+                step(minus_pos, True)
+                step(minus_pos, False)
+                self.assertEqual(gui.stream, 1)
+                self.assertEqual(gui.stream_num, 0)
+                self.assertEqual(on_changed.call_count, 2)
+
+                # Clicking - at lower bound 1 stays clamped and does not fire on_stream_changed
+                step(minus_pos, True)
+                step(minus_pos, False)
+                self.assertEqual(gui.stream, 1)
+                self.assertEqual(gui.stream_num, 0)
+                self.assertEqual(on_changed.call_count, 2)
+        finally:
+            imgui.destroy_context(ctx)
+
+    def test_spin_float_wraps_frequency_on_step_button_clicks(self):
+        ctx = imgui.create_context()
+        try:
+            io = imgui.get_io()
+            io.display_size = imgui.ImVec2(800, 600)
+            io.backend_flags |= int(imgui.BackendFlags_.renderer_has_textures)
+            io.delta_time = 0.016
+            gui = self._make_gui()
+            gui.playing = False
+
+            rects = {}
+            orig_input_float = nrsc5_gui.imgui.input_float
+
+            def tracking_input_float(label, *args, **kwargs):
+                res = orig_input_float(label, *args, **kwargs)
+                rects[label] = (imgui.get_item_rect_min(), imgui.get_item_rect_max())
+                return res
+
+            def step(mouse_pos=None, mouse_down=False):
+                if mouse_pos is not None:
+                    io.add_mouse_pos_event(mouse_pos[0], mouse_pos[1])
+                io.add_mouse_button_event(0, mouse_down)
+                imgui.new_frame()
+                imgui.set_next_window_pos(imgui.ImVec2(0, 0))
+                imgui.set_next_window_size(imgui.ImVec2(800, 600))
+                imgui.begin("Main")
+                gui.render_tuning_bar()
+                imgui.end()
+                imgui.render()
+
+            with mock.patch.object(nrsc5_gui.imgui, "input_float", side_effect=tracking_input_float):
+                step()
+                rmin, rmax = rects["##freq"]
+                fh = rmax.y - rmin.y
+                cy = (rmin.y + rmax.y) * 0.5
+                plus_pos = (rmax.x - fh * 0.5, cy)
+                minus_pos = (rmax.x - fh * 1.5 - 4.0, cy)
+
+                # Step down from 88.1 wraps immediately to 107.9
+                step(minus_pos, True)
+                self.assertEqual(gui.frequency, 107.9)
+                step(minus_pos, False)
+                self.assertEqual(gui.frequency, 107.9)
+
+                # Step up from 107.9 wraps immediately to 88.1
+                step(plus_pos, True)
+                self.assertEqual(gui.frequency, 88.1)
+                step(plus_pos, False)
+                self.assertEqual(gui.frequency, 88.1)
+        finally:
+            imgui.destroy_context(ctx)
+
+
+class AlbumArtScalingTests(unittest.TestCase):
+    def test_album_art_scales_to_fit_large_and_small_windows(self):
+        ctx = imgui.create_context()
+        try:
+            io = imgui.get_io()
+            io.backend_flags |= int(imgui.BackendFlags_.renderer_has_textures)
+            gui = nrsc5_gui.NRSC5GUI.__new__(nrsc5_gui.NRSC5GUI)
+            gui.cover_texture = SimpleNamespace(texture_id=lambda: 1, width=200, height=100)
+
+            drawn_sizes = []
+            orig_image = nrsc5_gui.imgui.image
+
+            def capture_image(tex_ref, size, *args, **kwargs):
+                drawn_sizes.append((size.x, size.y))
+                return orig_image(tex_ref, size, *args, **kwargs)
+
+            with mock.patch.object(nrsc5_gui.imgui, "image", side_effect=capture_image):
+                for win_w, win_h in ((900, 900), (200, 120)):
+                    io.display_size = imgui.ImVec2(win_w, win_h)
+                    for _ in range(2):
+                        drawn_sizes.clear()
+                        imgui.new_frame()
+                        imgui.set_next_window_pos(imgui.ImVec2(0, 0))
+                        imgui.set_next_window_size(imgui.ImVec2(win_w, win_h))
+                        imgui.begin("Main")
+                        imgui.begin_child("tab_container", imgui.ImVec2(0.0, 0.0))
+                        gui.render_album_art_tab()
+                        imgui.end_child()
+                        imgui.end()
+                        imgui.render()
+
+                    draw_w, draw_h = drawn_sizes[-1]
+                    main_win = imgui.internal.find_window_by_name("Main")
+                    self.assertEqual(len(main_win.dc.child_windows), 1)
+                    self.assertEqual(main_win.dc.child_windows[0].scroll_max.x, 0.0)
+                    self.assertEqual(main_win.dc.child_windows[0].scroll_max.y, 0.0)
+                    # Preserves 2:1 aspect ratio and scales up on 900x900, down on 200x120
+                    self.assertAlmostEqual(draw_w / draw_h, 2.0, places=3)
+                    if win_w == 900:
+                        self.assertGreater(draw_w, 320.0)
+                    else:
+                        self.assertLess(draw_w, 200.0)
+        finally:
+            imgui.destroy_context(ctx)
+
+    def test_album_art_uses_lanczos_resampling_and_caches_per_size(self):
+        ctx = imgui.create_context()
+        try:
+            io = imgui.get_io()
+            io.backend_flags |= int(imgui.BackendFlags_.renderer_has_textures)
+            io.display_size = imgui.ImVec2(600, 600)
+            gui = nrsc5_gui.NRSC5GUI.__new__(nrsc5_gui.NRSC5GUI)
+            gui.cover_texture = None
+            gui.cover_texture_size = None
+            src_img = nrsc5_gui.Image.new("RGBA", (200, 200), (10, 20, 30, 255))
+            gui.cover_source_image = src_img
+
+            uploaded_sizes = []
+
+            def fake_upload(pil_img):
+                uploaded_sizes.append(pil_img.size)
+                return SimpleNamespace(texture_id=lambda: 1, width=pil_img.width, height=pil_img.height)
+
+            orig_image = nrsc5_gui.imgui.image
+            with mock.patch.object(nrsc5_gui, "load_texture_from_pil", side_effect=fake_upload), \
+                 mock.patch.object(nrsc5_gui.imgui, "image", side_effect=lambda t, s, *a, **k: orig_image(t, s, *a, **k)), \
+                 mock.patch.object(src_img, "resize", wraps=src_img.resize) as spy_resize:
+                for _ in range(3):
+                    imgui.new_frame()
+                    imgui.set_next_window_pos(imgui.ImVec2(0, 0))
+                    imgui.set_next_window_size(imgui.ImVec2(600, 600))
+                    imgui.begin("Main")
+                    gui.render_album_art_tab()
+                    imgui.end()
+                    imgui.render()
+
+                # Resized once with LANCZOS and cached across steady frames
+                self.assertEqual(spy_resize.call_count, 1)
+                self.assertEqual(spy_resize.call_args[0][1], nrsc5_gui.Image.Resampling.LANCZOS)
+                self.assertEqual(len(uploaded_sizes), 1)
+                self.assertGreater(uploaded_sizes[0][0], 200)
+                self.assertEqual(gui.cover_texture_size, uploaded_sizes[0])
+
+                # Resizing the window triggers a single new Lanczos rescale
+                io.display_size = imgui.ImVec2(400, 400)
+                imgui.new_frame()
+                imgui.set_next_window_pos(imgui.ImVec2(0, 0))
+                imgui.set_next_window_size(imgui.ImVec2(400, 400))
+                imgui.begin("Main")
+                gui.render_album_art_tab()
+                imgui.end()
+                imgui.render()
+
+                self.assertEqual(spy_resize.call_count, 2)
+                self.assertEqual(len(uploaded_sizes), 2)
+                self.assertLess(uploaded_sizes[1][0], uploaded_sizes[0][0])
+        finally:
+            imgui.destroy_context(ctx)
+
+
 if __name__ == "__main__":
     unittest.main()

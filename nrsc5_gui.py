@@ -42,6 +42,18 @@ import nrsc5
 import play_log
 
 
+def load_pil_image(path):
+    """Load an image file into an RGBA PIL Image."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with Image.open(path) as img:
+            return img.convert("RGBA")
+    except Exception as exc:
+        logging.error("Failed to load image %s: %s", path, exc)
+        return None
+
+
 def load_texture_from_pil(pil_img):
     """Upload a PIL Image to a GPU texture (must be called on the GUI thread)."""
     rgba = pil_img.convert("RGBA")
@@ -369,6 +381,8 @@ class NRSC5GUI:
 
         # Texture & dirty flags (GUI thread only)
         self.cover_texture = None
+        self.cover_source_image = None
+        self.cover_texture_size = None
         self.cover_texture_clear = False
         self.pending_cover_path = ""
         self.map_thumb_texture = None
@@ -577,7 +591,6 @@ class NRSC5GUI:
         self.radio.start()
 
     def on_stream_changed(self):
-        self.clear_audio_buffer()
         with self.lock:
             self.last_xhdr = ""
             self.xhdr_changed = False
@@ -588,6 +601,7 @@ class NRSC5GUI:
             self.stream_info["logo"] = ""
             self.stream_info["bitrate"] = 0.0
             self.stream_num = int(self.stream) - 1
+        self.clear_audio_buffer()
         if self.playing:
             self.display_logo()
             self.update_bookmarked_state()
@@ -1114,10 +1128,14 @@ class NRSC5GUI:
 
         if clear_cover:
             self.cover_texture = None
+            self.cover_source_image = None
+            self.cover_texture_size = None
         if pending_cover:
-            tex = load_texture_from_file(pending_cover)
-            if tex is not None:
-                self.cover_texture = tex
+            img = load_pil_image(pending_cover)
+            if img is not None:
+                self.cover_source_image = img
+                self.cover_texture = None
+                self.cover_texture_size = None
 
         if map_thumb_dirty:
             if map_mode == 0:
@@ -1179,23 +1197,19 @@ class NRSC5GUI:
     def spin_float(label, value, step, step_fast, min_val, max_val, fmt, wrap=False, width=130.0):
         imgui.set_next_item_width(width)
         changed, new_val = imgui.input_float(label, float(value), step, step_fast, fmt)
-        result = value
+        result = float(value)
         committed = False
         if changed:
-            if not imgui.is_item_active():
-                # Step button clicked
-                if wrap:
-                    if new_val < min_val - 1e-4:
-                        new_val = max_val
-                    elif new_val > max_val + 1e-4:
-                        new_val = min_val
-                new_val = max(min_val, min(max_val, new_val))
-                result = round(new_val, 2)
-                committed = True
-            else:
-                result = new_val
-        if imgui.is_item_deactivated_after_edit():
-            result = round(max(min_val, min(max_val, float(result))), 2)
+            if wrap and imgui.is_item_active():
+                if new_val < min_val - 1e-4:
+                    new_val = max_val
+                elif new_val > max_val + 1e-4:
+                    new_val = min_val
+            new_val = max(min_val, min(max_val, float(new_val)))
+            result = round(new_val, 2)
+            committed = True
+        elif imgui.is_item_deactivated_after_edit():
+            result = round(max(min_val, min(max_val, result)), 2)
             committed = True
         return committed, result
 
@@ -1206,13 +1220,10 @@ class NRSC5GUI:
         result = int(value)
         committed = False
         if changed:
-            if not imgui.is_item_active():
-                result = max(min_val, min(max_val, int(new_val)))
-                committed = True
-            else:
-                result = int(new_val)
-        if imgui.is_item_deactivated_after_edit():
-            result = max(min_val, min(max_val, int(result)))
+            result = max(min_val, min(max_val, int(new_val)))
+            committed = True
+        elif imgui.is_item_deactivated_after_edit():
+            result = max(min_val, min(max_val, result))
             committed = True
         return committed, result
 
@@ -1324,20 +1335,37 @@ class NRSC5GUI:
         if committed_s and new_stream != self.stream:
             self.stream = new_stream
             self.on_stream_changed()
-        elif not committed_s:
-            self.stream = new_stream
 
     def render_album_art_tab(self):
         imgui.separator_text("Album Art")
         avail = imgui.get_content_region_avail()
+        cover_src = getattr(self, "cover_source_image", None)
+        if cover_src is not None:
+            tex_w, tex_h = float(cover_src.width), float(cover_src.height)
+            draw_w, draw_h = compute_fit_size(tex_w, tex_h, avail.x, avail.y, allow_upscale=True)
+            io = imgui.get_io()
+            fb_x = max(1.0, float(io.display_framebuffer_scale.x))
+            fb_y = max(1.0, float(io.display_framebuffer_scale.y))
+            target_px = (max(1, int(round(draw_w * fb_x))), max(1, int(round(draw_h * fb_y))))
+            if self.cover_texture is None or getattr(self, "cover_texture_size", None) != target_px:
+                img = cover_src if target_px == cover_src.size else cover_src.resize(target_px, Image.Resampling.LANCZOS)
+                tex = load_texture_from_pil(img)
+                if tex is not None:
+                    self.cover_texture = tex
+                    self.cover_texture_size = target_px
+        elif self.cover_texture is not None:
+            tex_w = float(getattr(self.cover_texture, "width", 0) or 0)
+            tex_h = float(getattr(self.cover_texture, "height", 0) or 0)
+            if tex_w <= 0.0 or tex_h <= 0.0:
+                tex_w, tex_h = 1.0, 1.0
+            draw_w, draw_h = compute_fit_size(tex_w, tex_h, avail.x, avail.y, allow_upscale=True)
+
         if self.cover_texture is not None:
-            side = max(120.0, min(avail.x - 16.0, avail.y - 16.0))
-            side = min(side, 320.0) if side > 240.0 else side
             cur = imgui.get_cursor_pos()
-            offset_x = max(0.0, (avail.x - side) * 0.5)
-            offset_y = max(0.0, (avail.y - side) * 0.5)
+            offset_x = max(0.0, (avail.x - draw_w) * 0.5)
+            offset_y = max(0.0, (avail.y - draw_h) * 0.5)
             imgui.set_cursor_pos(imgui.ImVec2(cur.x + offset_x, cur.y + offset_y))
-            imgui.image(imgui.ImTextureRef(self.cover_texture.texture_id()), imgui.ImVec2(side, side))
+            imgui.image(imgui.ImTextureRef(self.cover_texture.texture_id()), imgui.ImVec2(draw_w, draw_h))
         else:
             msg = "No Album Art"
             sz = imgui.calc_text_size(msg)
@@ -2342,6 +2370,8 @@ class NRSC5GUI:
 
         # Release GPU textures while rendering backend is still alive
         self.cover_texture = None
+        self.cover_source_image = None
+        self.cover_texture_size = None
         self.map_thumb_texture = None
         self.viewer_texture = None
         self.viewer_cache.clear()
