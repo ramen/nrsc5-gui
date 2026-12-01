@@ -17,6 +17,8 @@
 #    along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import collections
+import ctypes
+import ctypes.util
 import glob
 import io
 import json
@@ -33,6 +35,7 @@ from datetime import datetime, timezone
 import numpy as np
 from PIL import Image, ImageFont, ImageDraw
 import pyaudio
+import imgui_bundle
 from imgui_bundle import imgui, immapp, hello_imgui, icons_fontawesome_6, portable_file_dialogs as pfd
 
 import nrsc5
@@ -124,6 +127,99 @@ def begin_viewport_context_popup(popup_id):
     return imgui.begin_popup(popup_id)
 
 
+_glfw_set_window_opacity_fn = None
+_glfw_opacity_lookup_done = False
+
+_PyCapsule_GetName = ctypes.pythonapi.PyCapsule_GetName
+_PyCapsule_GetName.argtypes = [ctypes.py_object]
+_PyCapsule_GetName.restype = ctypes.c_char_p
+
+_PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
+_PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_PyCapsule_GetPointer.restype = ctypes.c_void_p
+
+
+def clamp_opacity(opacity):
+    return max(0.0, min(1.0, float(opacity)))
+
+
+def _extract_platform_handle(handle):
+    if not handle:
+        return 0
+    if isinstance(handle, int):
+        return handle
+    try:
+        name = _PyCapsule_GetName(handle)
+        ptr = _PyCapsule_GetPointer(handle, name)
+        return int(ptr or 0)
+    except (ValueError, TypeError, ctypes.ArgumentError):
+        return 0
+
+
+def _get_glfw_set_window_opacity():
+    global _glfw_set_window_opacity_fn, _glfw_opacity_lookup_done
+    if _glfw_opacity_lookup_done:
+        return _glfw_set_window_opacity_fn
+    _glfw_opacity_lookup_done = True
+
+    bundle_dir = os.path.dirname(imgui_bundle.__file__)
+    candidates = [
+        os.path.join(bundle_dir, name)
+        for name in ("libglfw.so.3", "libglfw.so", "libglfw.3.dylib", "libglfw.dylib", "glfw3.dll")
+    ]
+    sys_glfw = ctypes.util.find_library("glfw")
+    if sys_glfw:
+        candidates.append(sys_glfw)
+
+    for path in candidates:
+        if os.path.isabs(path) and not os.path.isfile(path):
+            continue
+        try:
+            lib = ctypes.CDLL(path)
+            fn = lib.glfwSetWindowOpacity
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_float]
+            fn.restype = None
+            _glfw_set_window_opacity_fn = fn
+            return fn
+        except (OSError, AttributeError):
+            continue
+    return None
+
+
+def apply_window_opacity(opacity, applied_windows=None):
+    """Apply OS window opacity (0.0-1.0) to all active GLFW viewport windows."""
+    opacity = clamp_opacity(opacity)
+    if applied_windows is None:
+        applied_windows = {}
+    if opacity >= 1.0 and not applied_windows:
+        return
+
+    try:
+        if not hello_imgui.get_glfw_window_address():
+            return
+    except RuntimeError:
+        return
+
+    active_ptrs = set()
+    for vp in imgui.get_platform_io().viewports:
+        if not vp.platform_window_created or not vp.platform_handle:
+            continue
+        ptr = _extract_platform_handle(vp.platform_handle)
+        if not ptr:
+            continue
+        active_ptrs.add(ptr)
+        if applied_windows.get(ptr) != opacity and (opacity < 1.0 or ptr in applied_windows):
+            set_opacity = _get_glfw_set_window_opacity()
+            if set_opacity is None:
+                break
+            set_opacity(ptr, ctypes.c_float(opacity))
+            applied_windows[ptr] = opacity
+
+    for ptr in list(applied_windows):
+        if ptr not in active_ptrs:
+            del applied_windows[ptr]
+
+
 class NRSC5GUI:
     AUDIO_SAMPLE_RATE = 44100
     AUDIO_SAMPLES_PER_FRAME = 2048
@@ -132,6 +228,7 @@ class NRSC5GUI:
     AUDIO_FRAMES_PER_BUFFER = AUDIO_SAMPLES_PER_FRAME * 2
     MAP_FILE = "map.png"
     VERSION = "2.0.0"
+    WINDOW_OPACITY = 0.8  # Window opacity for all windows (0.0 = transparent, 1.0 = opaque)
 
     log_level = 20  # decrease to 10 to enable debug logs
 
@@ -167,6 +264,7 @@ class NRSC5GUI:
         self.main_window_pos = (40, 40)
         self.main_window_size = (400, 620)
         self.has_saved_window_pos = False
+        self._applied_window_opacity = {}
 
         # Playback state
         self.image_changed = False
@@ -2179,10 +2277,14 @@ class NRSC5GUI:
         params.callbacks.default_icon_font = hello_imgui.DefaultIconFont.font_awesome6
         params.callbacks.post_init = self._configure_imgui
         params.callbacks.show_gui = self.show_gui
+        params.callbacks.after_swap = self._apply_window_opacity
         params.callbacks.before_exit = self.shutdown
         params.ini_disable = True
 
         immapp.run(params)
+
+    def _apply_window_opacity(self):
+        apply_window_opacity(self.WINDOW_OPACITY, self._applied_window_opacity)
 
     def _configure_imgui(self):
         io = imgui.get_io()
@@ -2192,6 +2294,7 @@ class NRSC5GUI:
         io.config_viewports_no_decoration = False
         io.config_viewports_no_default_parent = True
         io.config_viewports_platform_focus_sets_focus = False
+        self._apply_window_opacity()
 
 
 if __name__ == "__main__":

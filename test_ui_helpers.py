@@ -1,4 +1,7 @@
+import ctypes
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from imgui_bundle import imgui
 
@@ -81,6 +84,54 @@ class TooltipViewportTests(unittest.TestCase):
             self.assertLessEqual(settled_pos.x + settled_size.x, 1920.0 - 4.0)
         finally:
             imgui.destroy_context(ctx)
+
+
+class WindowOpacityTests(unittest.TestCase):
+    def test_clamp_opacity(self):
+        self.assertEqual(nrsc5_gui.clamp_opacity(-0.5), 0.0)
+        self.assertEqual(nrsc5_gui.clamp_opacity(0.0), 0.0)
+        self.assertEqual(nrsc5_gui.clamp_opacity(0.75), 0.75)
+        self.assertEqual(nrsc5_gui.clamp_opacity(1.5), 1.0)
+
+    def test_extract_platform_handle_supports_int_none_and_capsule(self):
+        self.assertEqual(nrsc5_gui._extract_platform_handle(None), 0)
+        self.assertEqual(nrsc5_gui._extract_platform_handle(0x1234), 0x1234)
+
+        capsule_new = ctypes.pythonapi.PyCapsule_New
+        capsule_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+        capsule_new.restype = ctypes.py_object
+        cap = capsule_new(ctypes.c_void_p(0xABCD), b"nb_handle", None)
+        self.assertEqual(nrsc5_gui._extract_platform_handle(cap), 0xABCD)
+
+    def test_apply_window_opacity_tracks_all_active_viewports(self):
+        vp_main = SimpleNamespace(platform_window_created=True, platform_handle=0x1001)
+        vp_map = SimpleNamespace(platform_window_created=True, platform_handle=0x1002)
+        vp_pending = SimpleNamespace(platform_window_created=False, platform_handle=0x1003)
+        pio = SimpleNamespace(viewports=[vp_main, vp_map, vp_pending])
+
+        calls = []
+
+        def fake_set_opacity(ptr, val):
+            calls.append((ptr, round(val.value, 4)))
+
+        applied = {}
+        with mock.patch.object(nrsc5_gui.hello_imgui, "get_glfw_window_address", return_value=0x1001), \
+             mock.patch.object(nrsc5_gui.imgui, "get_platform_io", return_value=pio), \
+             mock.patch.object(nrsc5_gui, "_get_glfw_set_window_opacity", return_value=fake_set_opacity):
+            nrsc5_gui.apply_window_opacity(0.8, applied)
+            self.assertEqual(calls, [(0x1001, 0.8), (0x1002, 0.8)])
+            self.assertEqual(applied, {0x1001: 0.8, 0x1002: 0.8})
+
+            # Unchanged viewports are not updated redundantly
+            calls.clear()
+            nrsc5_gui.apply_window_opacity(0.8, applied)
+            self.assertEqual(calls, [])
+
+            # Closing a viewport prunes it, and resetting to 1.0 updates remaining ones
+            pio.viewports = [vp_main]
+            nrsc5_gui.apply_window_opacity(1.0, applied)
+            self.assertEqual(calls, [(0x1001, 1.0)])
+            self.assertEqual(applied, {0x1001: 1.0})
 
 
 if __name__ == "__main__":
