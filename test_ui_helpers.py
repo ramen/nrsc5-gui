@@ -609,14 +609,30 @@ class AlbumArtScalingTests(unittest.TestCase):
         finally:
             imgui.destroy_context(ctx)
 
-    def test_album_art_tab_has_no_redundant_heading(self):
+    def test_tabs_have_no_redundant_headings(self):
         ctx = imgui.create_context()
         try:
             io = imgui.get_io()
             io.display_size = imgui.ImVec2(400, 300)
             io.backend_flags |= int(imgui.BackendFlags_.renderer_has_textures)
             gui = nrsc5_gui.NRSC5GUI.__new__(nrsc5_gui.NRSC5GUI)
+            gui.lock = nrsc5_gui.threading.RLock()
             gui.cover_texture = None
+            gui.playing = False
+            gui.gain = 0.0
+            gui.auto_gain = True
+            gui.ppm_error = 0
+            gui.rtl_device = 0
+            gui.map_data = {"map_mode": 0}
+            gui.map_thumb_texture = None
+            info = {
+                "callsign": "KJZZ",
+                "slogan": "",
+                "bitrate": 48.0,
+                "mer": [0.0, 0.0],
+                "ber": [0.0, 0.0, 0.0, 0.0],
+                "gain": 0.0,
+            }
 
             with mock.patch.object(nrsc5_gui.imgui, "separator_text") as spy_sep:
                 imgui.new_frame()
@@ -624,6 +640,9 @@ class AlbumArtScalingTests(unittest.TestCase):
                 imgui.set_next_window_size(imgui.ImVec2(400, 300))
                 imgui.begin("Main")
                 gui.render_album_art_tab()
+                gui.render_info_tab(info)
+                gui.render_settings_tab(info)
+                gui.render_maps_tab()
                 imgui.end()
                 imgui.render()
 

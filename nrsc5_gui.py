@@ -1447,7 +1447,6 @@ class NRSC5GUI:
             imgui.text_disabled(msg)
 
     def render_info_tab(self, info):
-        imgui.separator_text("Station Info")
         ber = [info["ber"][i] * 100.0 for i in range(4)]
 
         if imgui.begin_table("station_info_tbl", 3, imgui.TableFlags_.sizing_stretch_prop):
@@ -1538,8 +1537,6 @@ class NRSC5GUI:
             imgui.end_table()
 
     def render_settings_tab(self, info):
-        imgui.separator_text("Settings")
-
         if imgui.begin_table("settings_tbl", 3, imgui.TableFlags_.sizing_fixed_fit):
             imgui.table_setup_column("Label", imgui.TableColumnFlags_.width_fixed, immapp.em_size(6.0))
             imgui.table_setup_column("Input", imgui.TableColumnFlags_.width_fixed, immapp.em_size(8.0))
@@ -1695,7 +1692,6 @@ class NRSC5GUI:
                 self.play_bookmark(to_play)
 
     def render_maps_tab(self):
-        imgui.separator_text("Traffic & Weather Maps")
         with self.lock:
             map_mode = self.map_data["map_mode"]
 
