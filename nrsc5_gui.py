@@ -40,6 +40,7 @@ from imgui_bundle import imgui, immapp, hello_imgui, icons_fontawesome_6, portab
 
 import nrsc5
 import play_log
+import spectrum
 
 
 def load_pil_image(path):
@@ -54,11 +55,21 @@ def load_pil_image(path):
         return None
 
 
+def load_texture_from_rgba(rgba):
+    """Upload an HxWx4 uint8 RGBA numpy array to a GPU texture (GUI thread only)."""
+    try:
+        if not hello_imgui.get_glfw_window_address():
+            return None
+    except RuntimeError:
+        return None
+    arr = np.ascontiguousarray(rgba, dtype=np.uint8)
+    return hello_imgui.create_texture_gpu_from_rgba_data(arr)
+
+
 def load_texture_from_pil(pil_img):
     """Upload a PIL Image to a GPU texture (must be called on the GUI thread)."""
     rgba = pil_img.convert("RGBA")
-    arr = np.ascontiguousarray(np.array(rgba, dtype=np.uint8))
-    return hello_imgui.create_texture_gpu_from_rgba_data(arr)
+    return load_texture_from_rgba(np.array(rgba, dtype=np.uint8))
 
 
 def load_texture_from_file(path, resize=None):
@@ -370,6 +381,18 @@ class NRSC5GUI:
             "retention_hours": play_log.DEFAULT_RETENTION_HOURS,
             "view_mode": "timeline",
         }
+        self.show_spectrum = False
+        self.focus_spectrum = False
+        self.spectrum_config = {
+            "window_pos": [460, 64],
+            "window_size": [780, 520],
+            "smoothing_enabled": False,
+            "smoothing_alpha": spectrum.DEFAULT_SMOOTHING_ALPHA,
+        }
+        self.spectrum_tap = spectrum.SpectrumTap(spectrum.SAMPLE_RATE_SPS)
+        self.spectrum_snapshot = spectrum.SpectrumSnapshot()
+        self.spectrum_texture = None
+        self.spectrum_last_drawn_generation = -1
         self.play_log = play_log.PlayLog(retention_hours=play_log.DEFAULT_RETENTION_HOURS)
         self.play_log_dirty = False
         self.track_log_export_dialog = None
@@ -405,6 +428,8 @@ class NRSC5GUI:
 
         self.init_stream_info()
         self.load_settings()
+        self.spectrum_tap.set_center_freq_hz(float(self.frequency) * 1e6)
+        self.apply_spectrum_smoothing()
         self.process_weather_maps()
         self.audio_thread.start()
         self.lot_thread.start()
@@ -478,6 +503,21 @@ class NRSC5GUI:
                         self.track_log_config["retention_hours"] = play_log.clamp_retention(loaded_tl["retention_hours"])
                     if loaded_tl.get("view_mode") in ("timeline", "top_played"):
                         self.track_log_config["view_mode"] = loaded_tl["view_mode"]
+
+                if "spectrum_config" in config and isinstance(config["spectrum_config"], dict):
+                    loaded_sp = config["spectrum_config"]
+                    pos = loaded_sp.get("window_pos")
+                    if isinstance(pos, list) and len(pos) == 2:
+                        self.spectrum_config["window_pos"] = [int(pos[0]), int(pos[1])]
+                    sz = loaded_sp.get("window_size")
+                    if isinstance(sz, list) and len(sz) == 2:
+                        self.spectrum_config["window_size"] = [max(360, int(sz[0])), max(240, int(sz[1]))]
+                    if "smoothing_enabled" in loaded_sp:
+                        self.spectrum_config["smoothing_enabled"] = bool(loaded_sp["smoothing_enabled"])
+                    if "smoothing_alpha" in loaded_sp:
+                        alpha = float(loaded_sp["smoothing_alpha"])
+                        snapped = round(max(0.1, min(1.0, alpha)) * 10.0) / 10.0
+                        self.spectrum_config["smoothing_alpha"] = max(0.1, min(1.0, snapped))
         except (OSError, json.decoder.JSONDecodeError, ValueError, TypeError):
             logging.warning("Unable to load config")
 
@@ -535,6 +575,7 @@ class NRSC5GUI:
 
         self.clear_audio_buffer()
         self.playing = True
+        self.spectrum_tap.set_center_freq_hz(float(self.frequency) * 1e6)
         with self.lock:
             self.last_xhdr = ""
             self.station_str = f"{self.frequency:.1f}"
@@ -985,6 +1026,9 @@ class NRSC5GUI:
     def callback(self, evt_type, evt):
         if evt_type == nrsc5.EventType.LOST_DEVICE:
             logging.warning("Lost RTL-SDR device")
+        elif evt_type == nrsc5.EventType.IQ:
+            if self.playing:
+                self.spectrum_tap.feed(evt.data)
         elif evt_type == nrsc5.EventType.SYNC:
             if self.radio:
                 gain = self.radio.get_gain()
@@ -1248,6 +1292,29 @@ class NRSC5GUI:
         else:
             self.show_track_log = True
 
+    def apply_spectrum_smoothing(self):
+        alpha = (
+            self.spectrum_config["smoothing_alpha"]
+            if self.spectrum_config.get("smoothing_enabled", False)
+            else 1.0
+        )
+        self.spectrum_tap.set_smoothing_alpha(alpha)
+
+    def toggle_spectrum(self):
+        if self.show_spectrum:
+            self.show_spectrum = False
+            self.focus_spectrum = False
+        else:
+            self.show_spectrum = True
+
+    def tune_from_spectrum(self, mhz):
+        target = spectrum.snap_fm_tune_mhz(mhz)
+        prev = round(float(self.frequency), 1)
+        self.frequency = target
+        if self.playing and target != prev:
+            self.stop_playback()
+            self.start_playback()
+
     # ------------------------------------------------------------------
     # Rendering
     # ------------------------------------------------------------------
@@ -1309,6 +1376,12 @@ class NRSC5GUI:
             self.toggle_track_log()
         if imgui.is_item_hovered():
             show_tooltip("Recently Played Tracks")
+
+        imgui.same_line()
+        if imgui.button(f"{icons_fontawesome_6.ICON_FA_CHART_AREA}##btn_spectrum", imgui.ImVec2(btn_w, btn_h)):
+            self.toggle_spectrum()
+        if imgui.is_item_hovered():
+            show_tooltip("Spectrogram and Waterfall")
 
         imgui.same_line()
         if imgui.button(f"{icons_fontawesome_6.ICON_FA_CIRCLE_INFO}##about", imgui.ImVec2(btn_w, btn_h)):
@@ -2180,6 +2253,264 @@ class NRSC5GUI:
 
             imgui.end_table()
 
+    def render_spectrum(self):
+        if not self.show_spectrum:
+            return
+
+        pos = self.spectrum_config["window_pos"]
+        size = self.spectrum_config["window_size"]
+        imgui.set_next_window_pos(imgui.ImVec2(float(pos[0]), float(pos[1])), imgui.Cond_.appearing)
+        imgui.set_next_window_size(imgui.ImVec2(float(size[0]), float(size[1])), imgui.Cond_.appearing)
+        if self.focus_spectrum:
+            imgui.set_next_window_focus()
+            self.focus_spectrum = False
+
+        flags = (
+            imgui.WindowFlags_.no_docking
+            | imgui.WindowFlags_.no_collapse
+            | imgui.WindowFlags_.no_resize
+            | imgui.WindowFlags_.no_title_bar
+        )
+        expanded, still_open = imgui.begin("Spectrogram", True, flags)
+        if expanded:
+            vp = imgui.get_window_viewport()
+            main_vp = imgui.get_main_viewport()
+            cur_pos = imgui.get_window_pos()
+            cur_size = imgui.get_window_size()
+            if vp.id_ != main_vp.id_ and vp.platform_window_created and vp.size.x > 0 and vp.size.y > 0:
+                if abs(cur_size.x - vp.size.x) > 1.0 or abs(cur_size.y - vp.size.y) > 1.0:
+                    imgui.set_window_size(vp.size)
+                if abs(cur_pos.x - vp.pos.x) > 1.0 or abs(cur_pos.y - vp.pos.y) > 1.0:
+                    imgui.set_window_pos(vp.pos)
+                cur_pos = vp.pos
+                cur_size = vp.size
+            self.spectrum_config["window_pos"] = [int(cur_pos.x), int(cur_pos.y)]
+            self.spectrum_config["window_size"] = [int(cur_size.x), int(cur_size.y)]
+
+            # Header strip
+            imgui.align_text_to_frame_padding()
+            imgui.text(f"{self.frequency:.1f} MHz")
+            imgui.same_line()
+            imgui.text_disabled("span 1.488 Msps")
+            imgui.same_line()
+            imgui.text_disabled("Click to tune" if self.playing else "(stopped \u2014 press Play to feed the FFT)")
+            imgui.same_line()
+            imgui.text_disabled("|")
+            imgui.same_line()
+
+            smoothing_enabled = bool(self.spectrum_config.get("smoothing_enabled", False))
+            changed_en, new_en = imgui.checkbox("Spectrum Smoothing", smoothing_enabled)
+            if changed_en:
+                self.spectrum_config["smoothing_enabled"] = new_en
+                self.apply_spectrum_smoothing()
+
+            imgui.same_line()
+            smoothing_alpha = float(self.spectrum_config.get("smoothing_alpha", spectrum.DEFAULT_SMOOTHING_ALPHA))
+            slider_val = max(0.1, min(1.0, round((1.1 - smoothing_alpha) * 10.0) / 10.0))
+            imgui.begin_disabled(not new_en)
+            imgui.set_next_item_width(immapp.em_size(6.5))
+            changed_sl, new_slider = imgui.slider_float("##spectrum_smoothing_alpha", slider_val, 0.1, 1.0, "")
+            imgui.end_disabled()
+            if imgui.is_item_hovered(imgui.HoveredFlags_.allow_when_disabled):
+                show_tooltip("Spectrum smoothing strength")
+            if changed_sl:
+                snapped_slider = round(max(0.1, min(1.0, new_slider)) * 10.0) / 10.0
+                self.spectrum_config["smoothing_alpha"] = max(0.1, min(1.0, round(1.1 - snapped_slider, 1)))
+                self.apply_spectrum_smoothing()
+
+            imgui.separator()
+
+            self.spectrum_tap.snapshot_into(self.spectrum_snapshot)
+            avail = imgui.get_content_region_avail()
+            canvas_w = max(64.0, float(avail.x))
+            canvas_h = max(64.0, float(avail.y))
+            imgui.invisible_button("##spectrum_canvas", imgui.ImVec2(canvas_w, canvas_h))
+            clicked = imgui.is_item_clicked(imgui.MouseButton_.left)
+            p_min = imgui.get_item_rect_min()
+            p_max = imgui.get_item_rect_max()
+
+            left = p_min.x
+            right = p_max.x
+            width = max(1.0, right - left)
+            split_y = p_min.y + (p_max.y - p_min.y) * 0.40
+            spec_top = p_min.y
+            spec_bot = max(spec_top + 1.0, split_y)
+            spec_h = max(1.0, spec_bot - spec_top)
+            wf_top = min(p_max.y - 1.0, split_y + 2.0)
+            wf_bot = p_max.y
+
+            dl = imgui.get_window_draw_list()
+            dl.push_clip_rect(p_min, p_max, True)
+
+            # Panel backgrounds
+            dl.add_rect_filled(imgui.ImVec2(left, spec_top), imgui.ImVec2(right, spec_bot), imgui.IM_COL32(8, 10, 16, 255), 2.0)
+            dl.add_rect_filled(imgui.ImVec2(left, wf_top), imgui.ImVec2(right, wf_bot), imgui.IM_COL32(4, 5, 10, 255), 2.0)
+
+            db_top = -10.0
+            db_bot = -100.0
+            db_span = db_top - db_bot
+
+            def db_to_y(db_val):
+                t = max(0.0, min(1.0, (db_val - db_bot) / db_span))
+                return spec_bot - t * spec_h
+
+            font = imgui.get_font()
+            font_sz = max(1.0, float(imgui.get_font_size()))
+            small_font_sz = max(9.0, font_sz * 0.72)
+
+            # dB gridlines every 20 dB
+            grid_col = imgui.IM_COL32(28, 36, 52, 255)
+            db_label_col = imgui.IM_COL32(110, 130, 160, 255)
+            for db_mark in (-10, -30, -50, -70, -90):
+                y = db_to_y(float(db_mark))
+                dl.add_line(imgui.ImVec2(left, y), imgui.ImVec2(right, y), grid_col, 0.8)
+                dl.add_text(
+                    font,
+                    small_font_sz,
+                    imgui.ImVec2(left + 4.0, max(spec_top, y - small_font_sz - 1.0)),
+                    db_label_col,
+                    f"{db_mark}",
+                )
+
+            # HD digital sideband shading (±129..±199 kHz from carrier)
+            sample_rate = float(self.spectrum_snapshot.sample_rate_sps)
+            if sample_rate > 1.0:
+                nyquist = sample_rate * 0.5
+
+                def hz_to_x(hz):
+                    t = max(0.0, min(1.0, (hz + nyquist) / (2.0 * nyquist)))
+                    return left + t * width
+
+                hd_col = imgui.IM_COL32(80, 160, 255, 18)
+                dl.add_rect_filled(
+                    imgui.ImVec2(hz_to_x(-spectrum.HD_SIDEBAND_OUTER_HZ), spec_top),
+                    imgui.ImVec2(hz_to_x(-spectrum.HD_SIDEBAND_INNER_HZ), spec_bot),
+                    hd_col,
+                )
+                dl.add_rect_filled(
+                    imgui.ImVec2(hz_to_x(spectrum.HD_SIDEBAND_INNER_HZ), spec_top),
+                    imgui.ImVec2(hz_to_x(spectrum.HD_SIDEBAND_OUTER_HZ), spec_bot),
+                    hd_col,
+                )
+
+            # Spectrum trace + gradient fill mesh
+            spec = self.spectrum_snapshot.spectrum_db
+            n_bins = int(len(spec))
+            if n_bins > 0:
+                columns = max(64, min(n_bins, int(round(width))))
+                xs = np.linspace(left, right, columns, dtype=np.float32)
+                bin_edges = (np.arange(columns + 1) * n_bins) // columns
+                peaks = np.empty(columns, dtype=np.float32)
+                for i in range(columns):
+                    b0 = int(bin_edges[i])
+                    b1 = max(b0 + 1, min(n_bins, int(bin_edges[i + 1])))
+                    peaks[i] = float(np.max(spec[b0:b1]))
+
+                hs = np.clip((peaks - db_bot) / db_span, 0.0, 1.0)
+                ys_top = spec_bot - hs * spec_h
+
+                uv = imgui.get_font_tex_uv_white_pixel()
+                bot_col = imgui.IM_COL32(20, 50, 120, 30)
+                base_vtx = dl._vtx_current_idx
+                dl.prim_reserve((columns - 1) * 6, columns * 2)
+
+                trace_pts = []
+                for i in range(columns):
+                    x_f = float(xs[i])
+                    y_f = float(ys_top[i])
+                    h = float(hs[i])
+                    top_col = imgui.IM_COL32(
+                        int(round(20.0 + 60.0 * h)),
+                        int(round(50.0 + 100.0 * h)),
+                        int(round(120.0 + 135.0 * h)),
+                        int(round(30.0 + 170.0 * h)),
+                    )
+                    dl.prim_write_vtx(imgui.ImVec2(x_f, y_f), uv, top_col)
+                    dl.prim_write_vtx(imgui.ImVec2(x_f, spec_bot), uv, bot_col)
+                    trace_pts.append(imgui.ImVec2(x_f, y_f))
+
+                for i in range(1, columns):
+                    p = base_vtx + (i - 1) * 2
+                    q = p + 1
+                    r = p + 2
+                    s = p + 3
+                    dl.prim_write_idx(p)
+                    dl.prim_write_idx(q)
+                    dl.prim_write_idx(s)
+                    dl.prim_write_idx(p)
+                    dl.prim_write_idx(s)
+                    dl.prim_write_idx(r)
+
+                dl.add_polyline(trace_pts, imgui.IM_COL32(220, 230, 255, 255), 1.2, 0)
+
+            # FM 200 kHz channel raster lines & frequency labels
+            center_mhz = (
+                self.spectrum_snapshot.center_freq_hz / 1_000_000.0
+                if self.spectrum_snapshot.center_freq_hz > 0.0
+                else float(self.frequency)
+            )
+            half_span_mhz = (sample_rate / 2.0 / 1_000_000.0) if sample_rate > 1.0 else 0.0
+            view_min_mhz = center_mhz - half_span_mhz
+            view_max_mhz = center_mhz + half_span_mhz
+            if view_max_mhz > view_min_mhz:
+                first_slot = math.ceil((view_min_mhz - spectrum.FM_TUNE_BASE_MHZ) / spectrum.FM_TUNE_STEP_MHZ)
+                last_slot = math.floor((view_max_mhz - spectrum.FM_TUNE_BASE_MHZ) / spectrum.FM_TUNE_STEP_MHZ)
+                raster_col = imgui.IM_COL32(36, 48, 70, 255)
+                freq_label_col = imgui.IM_COL32(150, 170, 200, 255)
+                freq_scale = small_font_sz / font_sz
+                for slot in range(first_slot, last_slot + 1):
+                    mhz = spectrum.FM_TUNE_BASE_MHZ + slot * spectrum.FM_TUNE_STEP_MHZ
+                    t = max(0.0, min(1.0, (mhz - view_min_mhz) / (view_max_mhz - view_min_mhz)))
+                    x = left + t * width
+                    dl.add_line(imgui.ImVec2(x, spec_top), imgui.ImVec2(x, spec_bot), raster_col, 0.8)
+                    lbl = f"{mhz:.1f}"
+                    lbl_w = imgui.calc_text_size(lbl).x * freq_scale
+                    dl.add_text(
+                        font,
+                        small_font_sz,
+                        imgui.ImVec2(x - lbl_w * 0.5, max(spec_top, spec_bot - small_font_sz - 2.0)),
+                        freq_label_col,
+                        lbl,
+                    )
+
+            # Waterfall texture (rebuilt only when tap generation advances)
+            gen = self.spectrum_snapshot.generation
+            if self.spectrum_texture is None or self.spectrum_last_drawn_generation != gen:
+                rgba = spectrum.build_waterfall_rgba(
+                    self.spectrum_snapshot.waterfall,
+                    self.spectrum_snapshot.waterfall_head,
+                )
+                tex = load_texture_from_rgba(rgba)
+                if tex is not None:
+                    self.spectrum_texture = tex
+                    self.spectrum_last_drawn_generation = gen
+
+            if self.spectrum_texture is not None:
+                dl.add_image(
+                    imgui.ImTextureRef(self.spectrum_texture.texture_id()),
+                    imgui.ImVec2(left, wf_top),
+                    imgui.ImVec2(right, wf_bot),
+                )
+
+            # Center-frequency carrier marker across both halves
+            cx = left + width * 0.5
+            center_col = imgui.IM_COL32(255, 60, 60, 110)
+            dl.add_line(imgui.ImVec2(cx, spec_top), imgui.ImVec2(cx, spec_bot), center_col, 1.0)
+            dl.add_line(imgui.ImVec2(cx, wf_top), imgui.ImVec2(cx, wf_bot), center_col, 1.0)
+
+            dl.pop_clip_rect()
+
+            if clicked and sample_rate > 1.0:
+                mouse = imgui.get_mouse_pos()
+                if left <= mouse.x <= right and spec_top <= mouse.y <= wf_bot:
+                    t = max(0.0, min(1.0, (mouse.x - left) / width))
+                    clicked_mhz = center_mhz - half_span_mhz + t * 2.0 * half_span_mhz
+                    self.tune_from_spectrum(clicked_mhz)
+
+        imgui.end()
+        if not still_open:
+            self.show_spectrum = False
+
     def render_about_modal(self):
         if self.open_about_modal:
             imgui.open_popup("About NRSC5 GUI")
@@ -2278,7 +2609,7 @@ class NRSC5GUI:
                 and self.map_data["viewer_config"]["animate"]
                 and len(self.weather_maps) > 1
             )
-        runner_params.fps_idling.enable_idling = not animating
+        runner_params.fps_idling.enable_idling = not (animating or (self.show_spectrum and self.playing))
         runner_params.fps_idling.fps_idle = 10.0
 
         with self.lock:
@@ -2337,6 +2668,7 @@ class NRSC5GUI:
 
         self.render_map_viewer()
         self.render_track_log()
+        self.render_spectrum()
         self.render_about_modal()
         self.render_error_modal()
 
@@ -2378,6 +2710,7 @@ class NRSC5GUI:
         self.icon_weather_texture = None
         self.logo_texture = None
         self.radar_key_texture = None
+        self.spectrum_texture = None
 
         try:
             with self.lock:
@@ -2402,6 +2735,7 @@ class NRSC5GUI:
                     "bookmarks": sorted_bookmarks,
                     "map_data": self.map_data,
                     "track_log_config": self.track_log_config,
+                    "spectrum_config": self.spectrum_config,
                 }
                 json.dump(config, file, indent=2)
 

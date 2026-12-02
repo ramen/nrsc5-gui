@@ -214,6 +214,18 @@ class PopupTitlebarTests(unittest.TestCase):
             gui.track_log_export_dialog = None
             gui.track_log_status = ""
             gui.track_log_status_time = 0.0
+            gui.show_spectrum = True
+            gui.focus_spectrum = False
+            gui.spectrum_config = {
+                "window_pos": [50, 200],
+                "window_size": [400, 300],
+                "smoothing_enabled": False,
+                "smoothing_alpha": 0.5,
+            }
+            gui.spectrum_tap = nrsc5_gui.spectrum.SpectrumTap()
+            gui.spectrum_snapshot = nrsc5_gui.spectrum.SpectrumSnapshot()
+            gui.spectrum_texture = None
+            gui.spectrum_last_drawn_generation = -1
             gui.open_about_modal = True
             gui.logo_texture = None
             gui.open_error_modal = False
@@ -223,18 +235,22 @@ class PopupTitlebarTests(unittest.TestCase):
                 imgui.new_frame()
                 gui.render_map_viewer()
                 gui.render_track_log()
+                gui.render_spectrum()
                 gui.render_about_modal()
                 imgui.end_frame()
                 imgui.render()
 
             map_win = imgui.internal.find_window_by_name("Map Viewer")
             tl_win = imgui.internal.find_window_by_name("Track History")
+            spec_win = imgui.internal.find_window_by_name("Spectrogram")
             about_win = imgui.internal.find_window_by_name("About NRSC5 GUI")
             self.assertIsNotNone(map_win)
             self.assertIsNotNone(tl_win)
+            self.assertIsNotNone(spec_win)
             self.assertIsNotNone(about_win)
             self.assertEqual(map_win.title_bar_height, 0.0)
             self.assertEqual(tl_win.title_bar_height, 0.0)
+            self.assertEqual(spec_win.title_bar_height, 0.0)
             self.assertEqual(about_win.title_bar_height, 0.0)
 
             for cw in map_win.dc.child_windows:
@@ -257,6 +273,8 @@ class ToolbarPopupToggleTests(unittest.TestCase):
         gui.last_anim_time = 0.0
         gui.show_track_log = False
         gui.focus_track_log = False
+        gui.show_spectrum = False
+        gui.focus_spectrum = False
         gui.open_about_modal = False
         return gui
 
@@ -294,6 +312,7 @@ class ToolbarPopupToggleTests(unittest.TestCase):
                 step()
                 map_key = next(k for k in btn_centers if k.endswith("##btn_map"))
                 log_key = next(k for k in btn_centers if k.endswith("##btn_track_log"))
+                spec_key = next(k for k in btn_centers if k.endswith("##btn_spectrum"))
 
                 # Click Map Viewer button -> opens
                 step(btn_centers[map_key], True)
@@ -317,6 +336,17 @@ class ToolbarPopupToggleTests(unittest.TestCase):
                 step(btn_centers[log_key], False)
                 self.assertFalse(gui.show_track_log)
                 self.assertFalse(gui.focus_track_log)
+
+                # Click Spectrogram button -> opens
+                step(btn_centers[spec_key], True)
+                step(btn_centers[spec_key], False)
+                self.assertTrue(gui.show_spectrum)
+
+                # Click Spectrogram button again -> closes
+                step(btn_centers[spec_key], True)
+                step(btn_centers[spec_key], False)
+                self.assertFalse(gui.show_spectrum)
+                self.assertFalse(gui.focus_spectrum)
 
             # Also verify the image_button branch for Map Viewer toggles open/closed
             gui.icon_weather_texture = SimpleNamespace(texture_id=lambda: 1)
