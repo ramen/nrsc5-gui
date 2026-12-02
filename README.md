@@ -2,7 +2,7 @@
 
 A personal fork of [nrsc5-gui](https://github.com/cmnybo/nrsc5-gui) — a graphical interface for [nrsc5](https://github.com/theori-io/nrsc5) for listening to FM HD Radio stations with an RTL-SDR dongle.
 
-This fork replaces the original GTK/Glade interface with [Dear ImGui](https://github.com/ocornut/imgui) (via [imgui-bundle](https://pthom.github.io/imgui_bundle/)) and adds several features inspired by `nrsc5-studio`, including a live spectrogram/waterfall display and persistent track history logging.
+This fork replaces the original GTK/Glade interface with [Dear ImGui](https://github.com/ocornut/imgui) (via [imgui-bundle](https://pthom.github.io/imgui_bundle/)) and adds several features inspired by [nrsc5-studio](https://github.com/LTCAshraven/nrsc5-studio), including a live spectrogram/waterfall display and persistent track history logging.
 
 > **Note:** This is a personal fork tailored to my own setup and preferences. You are welcome to use or modify it, **but it is provided as-is with no support promised.**
 
@@ -90,7 +90,7 @@ python3 -m unittest discover -s . -p "test_*.py"
 
 - Original `nrsc5-gui` by Cody Nybo and Clayton Smith ([cmnybo/nrsc5-gui](https://github.com/cmnybo/nrsc5-gui))
 - `nrsc5` library by [theori-io/nrsc5](https://github.com/theori-io/nrsc5)
-- Spectrogram/waterfall and track history features inspired by `nrsc5-studio`
+- Spectrogram/waterfall and track history features inspired by [nrsc5-studio](https://github.com/LTCAshraven/nrsc5-studio)
 
 Licensed under the **GNU General Public License v3.0 (GPL-3.0)**, inherited from upstream `nrsc5-gui`.
 
