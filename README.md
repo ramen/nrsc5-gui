@@ -1,86 +1,94 @@
-NRSC5-GUI is a graphical interface for [nrsc5](https://github.com/theori-io/nrsc5).  
-It makes it easy to play your favorite FM HD radio stations using an RTL-SDR dongle.  
-It will also display weather radar and traffic maps if the radio station provides them.
+# nrsc5-gui (ImGui Fork)
 
-# Dependencies
+A personal fork of [nrsc5-gui](https://github.com/cmnybo/nrsc5-gui) — a graphical interface for [nrsc5](https://github.com/theori-io/nrsc5) for listening to FM HD Radio stations with an RTL-SDR dongle.
 
-The following programs are required to run NRSC5-GUI
+This fork replaces the original GTK/Glade interface with [Dear ImGui](https://github.com/ocornut/imgui) (via [imgui-bundle](https://pthom.github.io/imgui_bundle/)) and adds several features inspired by `nrsc5-studio`, including a live spectrogram/waterfall display and persistent track history logging.
 
-* [Python 3](https://www.python.org/downloads/release)
-* [imgui-bundle](https://pthom.github.io/imgui_bundle/)
-* [NumPy](https://numpy.org/)
-* [Pillow](https://pillow.readthedocs.io/en/stable/)
-* [PyAudio](https://people.csail.mit.edu/hubert/pyaudio/)
-* [nrsc5](https://github.com/theori-io/nrsc5)
+> **Note:** This is a personal fork tailored to my own setup and preferences. You are welcome to use or modify it, **but it is provided as-is with no support promised.**
 
+## What Changed From Upstream
 
-# Setup
-1. Install the latest version of Python 3, imgui-bundle, NumPy, Pillow and PyAudio.
-2. Compile and install nrsc5.
-3. Install nrsc5-gui files in a directory where you have write permissions.
+- **Dear ImGui UI (`imgui-bundle`)**: Dropped GTK and `.glade` layouts in favor of a self-contained GPU-rendered ImGui interface with multi-viewport popup windows, Font Awesome 6 icons, and tiling-window-manager-friendly popup/tooltip behavior.
+- **Spectrogram & Waterfall (`spectrum.py`)**: Live 1.488 Msps I/Q FFT spectrum trace and 256-row rolling turbo-colormap waterfall with HD sideband markers, optional EMA smoothing, and click-to-tune snapping to the 200 kHz FM raster.
+- **Track History (`play_log.py`)**: Per-station play log with Timeline and Top Played views, station-ID metadata filtering, deduplication/rate-limiting, configurable rolling retention (`1h`–`7d`), clipboard copy, and CSV export.
+- **Audio & Event Buffering**: Pre-buffered PyAudio output (`AUDIO_PREBUFFER_FRAMES = 4`, bounded 32-frame queue) and a background LOT worker thread so disk I/O and map/image decoding do not stall `nrsc5` callbacks.
+- **UI Tweaks**: Scaled album art (including upscaling to fit the pane), toggleable toolbar popups, and configurable window opacity (`NRSC5GUI.WINDOW_OPACITY` in `nrsc5_gui.py`).
 
-The configuration files will be created in the same directory as nrsc5-gui.py.
-An aas directory will be created for downloaded files and a map directory will be created to
-store weather & traffic maps in.
+## Dependencies
 
-# Usage
-Open the Settings tab and enter the frequency in MHz of the station you want to play.  
-Select the stream (1 is the main stream, some stations have additional streams).  
-Set the gain to Auto (you can specify the RF gain in dB in case auto doesn't work for your station).  
-You can enter a PPM correction value if your RTL-SDR dongle has an offset.  
-If you have more than one RTL-SDR dongle, you can enter the device number for the one you want to use.  
+- **Python 3** (developed and tested on Python 3.13)
+- **[nrsc5](https://github.com/theori-io/nrsc5)** (`libnrsc5.so` on Linux, `libnrsc5.dylib` on macOS, or `libnrsc5.dll` on Windows, installed somewhere on your dynamic library search path) + an RTL-SDR dongle and drivers
+- Python packages:
+  - `imgui-bundle`
+  - `numpy`
+  - `Pillow`
+  - `pyaudio` (requires PortAudio)
 
-After setting your station, click the play button to start playing the station.  
-It will take about 10 seconds to begin playing if the signal strength is good.  
-Note: The settings cannot be changed while playing.
+Example installation on Linux (after building/installing `nrsc5` and PortAudio):
 
-## Album Art & Track Info
-Some stations will send album art and station logos. These will be displayed in the Album Art tab if available.  
-Most stations will send the song title, artist, and album. These are displayed in the Track Info pane if available.  
+```bash
+pip install imgui-bundle numpy Pillow pyaudio
+```
 
-## Bookmarks
-When a station is playing, you can click the Bookmark Station button to add it to the bookmarks list.  
-You can click on the name in the bookmarks list to edit it.  
-Double click the station to switch to it.  
-Click the Delete Bookmark button to delete it.
+## Running
 
-## Station Info
-The station name and slogan is displayed in the Info tab.  
-The current audio bit rate is displayed in the Info tab. The bit rate is also shown on the status bar.
+Make sure the directory containing `nrsc5_gui.py` is writable (runtime files are stored alongside the script), then run:
 
-### Signal Strength
-The Modulation Error Ratio for the lower and upper sidebands is displayed in the Info tab.  
-High MER values for both sidebands indicates a strong signal.  
-The Bit Error Rate is shown in the Info tab. High BER values will cause the audio to glitch or drop out.  
-The average BER is also shown on the status bar.
+```bash
+python3 nrsc5_gui.py
+```
 
-## Maps
-When listening to radio stations operated by [iHeartMedia](https://iheartmedia.com/iheartmedia/stations),
-you can view live traffic maps and weather radar. The maps are typically sent every few minutes and
-will be displayed once loaded.  
-Clicking the Map Viewer button on the toolbar will open a larger window to view the maps at full size.  
-The weather radar information from the last 12 hours will be stored and can be played back by
-selecting the Animate Radar option. The delay between frames (in seconds) can be adjusted by changing
-the Animation Speed value.
+On first run, the application creates `config.json`, `play_log.json`, `station_logos.json`, `aas/` (downloaded album art and station logos), and `map/` (traffic and weather radar maps) in the repository directory.
 
-### Map Customization
-The default map used for the weather radar comes from [OpenStreetMap](https://www.openstreetmap.org).
-You can replace the map.png image with a map from any website that will let you export map tiles.  
-The tiles used are (35,84) to (81,110) at zoom level 8. The image is 12032x6912 pixels.  
-The portion of the map used for your area is cached in the map directory.
-If you change the map image, you will have to delete the base_map images in the map directory so
-they will be recreated with the new map.
+## Features & Usage
 
-## Screenshots
-![album art tab](https://raw.githubusercontent.com/cmnybo/nrsc5-gui/master/screenshots/album_art_tab.png "Album Art Tab")
-![info tab](https://raw.githubusercontent.com/cmnybo/nrsc5-gui/master/screenshots/info_tab.png "Info Tab")
-![settings tab](https://raw.githubusercontent.com/cmnybo/nrsc5-gui/master/screenshots/settings_tab.png "Settings Tab")
+### Tuning & Main Window
+- **Toolbar**: Play/Stop playback, Bookmark/Delete Bookmark, and toggle the **Map Viewer**, **Track History**, **Spectrogram**, and **About** windows.
+- **Tuning Bar**: Set the FM **Frequency** (`88.1`–`107.9` MHz in `0.2` MHz steps; locked while playing) and select the HD **Stream** (`1`–`4`; switchable while playing).
+- **Tabs**:
+  - **Album Art**: Displays and scales the current track's album cover or station logo.
+  - **Info**: Shows station callsign, slogan, audio bitrate, lower/upper MER (dB), and current/avg/min/max BER (%).
+  - **Settings**: Configure RF **Gain** or **Auto** gain, crystal **PPM Error**, and **RTL Device** index (locked while playing).
+  - **Bookmarks**: Sortable station list. Double-click a row to play; right-click for Play/Rename/Delete, or press `F2` to rename the selected bookmark.
+  - **Maps**: Preview thumbnail for Traffic Map or Weather Radar.
+- **Track Info & Status Bar**: Displays current Title, Artist, Album, callsign, bitrate, auto gain, and average error rate.
 
-![bookmarks tab](https://raw.githubusercontent.com/cmnybo/nrsc5-gui/master/screenshots/bookmarks_tab.png "Bookmarks Tab")
-![map tab](https://raw.githubusercontent.com/cmnybo/nrsc5-gui/master/screenshots/map_tab.png "Map Tab")
+### Spectrogram & Waterfall
+Open from the chart icon in the toolbar while playing (or stopped to inspect the last frame):
+- **Top panel**: 1024-point Hann-windowed FFT centered on the tuned frequency (`1.488 Msps` span), 20 dB gridlines, shaded HD digital sidebands (`±129–199 kHz`), and 200 kHz FM channel markers.
+- **Bottom panel**: 256-row rolling waterfall using a turbo colormap (newest data at the top).
+- **Spectrum Smoothing**: Enable and adjust the EMA smoothing strength slider in the header (applies to the spectrum line only; the waterfall always shows raw intensity).
+- **Click-to-Tune**: Left-click anywhere on the spectrogram or waterfall to snap to the nearest 200 kHz FM channel and retune.
 
-## Version History
-1.0.0 Initial Release  
-1.0.1 Fixed compatibility with display scaling  
-1.1.0 Added weather radar and traffic map viewer  
-2.0.0 Updated to use the nrsc5 API
+### Track History
+Open from the history icon in the toolbar:
+- **Views**: Switch between **Timeline** (most recent first, hover time for full timestamp) and **Top Played** (aggregated play counts and last-played time) for the currently tuned `frequency-stream`.
+- **Copy**: Right-click any row to copy `"Artist - Title"` to the clipboard.
+- **Retention**: Click the rolling window button (`1h`, `6h`, `12h`, `24h`, `48h`, `72h`, `7d`; capped at 5,000 entries total). Persisted in `play_log.json`.
+- **Export / Clear**: Export the current station's log to CSV or clear its history.
+
+### Traffic & Weather Maps
+When tuned to stations broadcasting TTN/iHeartMedia traffic or weather radar data:
+- **Map Viewer**: Open from the weather icon in the toolbar to view full-size **Weather Radar** (with `radar_key.png` legend) or **Traffic Map**.
+- **Options**: Toggle **Scale Radar** (fit to window, up to 600×600), **Animate Radar** (plays back up to 12 hours of cached radar frames), and **Animation Speed** (`0.10`–`2.00` seconds per frame).
+- **Custom Base Map**: Weather overlays are composited onto a cropped region of `map.png` (OpenStreetMap zoom level 8, tiles `(35, 84)` to `(81, 110)`). You can regenerate `map.png` with `python3 build_map.py` or replace `map.png` with your own tile export; delete `map/base_map_*.png` afterward so cropped base maps are regenerated.
+
+### Window Opacity
+By default, `NRSC5GUI.WINDOW_OPACITY` in `nrsc5_gui.py` is set to `0.8`. Change it to `1.0` if you want fully opaque windows.
+
+## Tests
+
+Run the unit test suite (covers DSP/spectrum logic, track history logging, audio/LOT buffering, and UI layout/helpers):
+
+```bash
+python3 -m unittest discover -s . -p "test_*.py"
+```
+
+## Credits & License
+
+- Original `nrsc5-gui` by Cody Nybo and Clayton Smith ([cmnybo/nrsc5-gui](https://github.com/cmnybo/nrsc5-gui))
+- `nrsc5` library by [theori-io/nrsc5](https://github.com/theori-io/nrsc5)
+- Spectrogram/waterfall and track history features inspired by `nrsc5-studio`
+
+Licensed under the **GNU General Public License v3.0 (GPL-3.0)**, inherited from upstream `nrsc5-gui`.
+
