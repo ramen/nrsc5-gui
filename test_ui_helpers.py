@@ -609,6 +609,121 @@ class AlbumArtScalingTests(unittest.TestCase):
         finally:
             imgui.destroy_context(ctx)
 
+    def test_album_art_tab_has_no_redundant_heading(self):
+        ctx = imgui.create_context()
+        try:
+            io = imgui.get_io()
+            io.display_size = imgui.ImVec2(400, 300)
+            io.backend_flags |= int(imgui.BackendFlags_.renderer_has_textures)
+            gui = nrsc5_gui.NRSC5GUI.__new__(nrsc5_gui.NRSC5GUI)
+            gui.cover_texture = None
+
+            with mock.patch.object(nrsc5_gui.imgui, "separator_text") as spy_sep:
+                imgui.new_frame()
+                imgui.set_next_window_pos(imgui.ImVec2(0, 0))
+                imgui.set_next_window_size(imgui.ImVec2(400, 300))
+                imgui.begin("Main")
+                gui.render_album_art_tab()
+                imgui.end()
+                imgui.render()
+
+            spy_sep.assert_not_called()
+        finally:
+            imgui.destroy_context(ctx)
+
+
+class ShowAlbumDisplayTests(unittest.TestCase):
+    def test_show_album_defaults_to_false(self):
+        self.assertFalse(nrsc5_gui.NRSC5GUI.SHOW_ALBUM)
+
+    def test_track_info_respects_show_album(self):
+        info = {"title": "Track Title", "artist": "Track Artist", "album": "Track Album"}
+        for show_album, expected_ids in (
+            (False, ["##track_title", "##track_artist"]),
+            (True, ["##track_title", "##track_artist", "##track_album"]),
+        ):
+            ctx = imgui.create_context()
+            try:
+                io = imgui.get_io()
+                io.display_size = imgui.ImVec2(400, 300)
+                io.backend_flags |= int(imgui.BackendFlags_.renderer_has_textures)
+                gui = nrsc5_gui.NRSC5GUI.__new__(nrsc5_gui.NRSC5GUI)
+                gui.SHOW_ALBUM = show_album
+
+                seen_inputs = []
+                orig_input_text = nrsc5_gui.imgui.input_text
+
+                def capture_input_text(label, *args, **kwargs):
+                    seen_inputs.append(label)
+                    return orig_input_text(label, *args, **kwargs)
+
+                with mock.patch.object(nrsc5_gui.imgui, "input_text", side_effect=capture_input_text):
+                    imgui.new_frame()
+                    imgui.set_next_window_pos(imgui.ImVec2(0, 0))
+                    imgui.set_next_window_size(imgui.ImVec2(400, 300))
+                    imgui.begin("Main")
+                    gui.render_track_info(info)
+                    imgui.end()
+                    imgui.render()
+
+                self.assertEqual(seen_inputs, expected_ids)
+            finally:
+                imgui.destroy_context(ctx)
+
+    def test_track_log_timeline_respects_show_album(self):
+        entry = nrsc5_gui.play_log.PlayEntry(
+            ts_millis=1700000000000,
+            title="Track Title",
+            artist="Track Artist",
+            frequency=88.1,
+            stream=1,
+            album="Track Album",
+        )
+        for show_album, expected_cols in (
+            (False, ["Time", "Title", "Artist"]),
+            (True, ["Time", "Title", "Artist", "Album"]),
+        ):
+            ctx = imgui.create_context()
+            try:
+                io = imgui.get_io()
+                io.display_size = imgui.ImVec2(500, 300)
+                io.backend_flags |= int(imgui.BackendFlags_.renderer_has_textures)
+                gui = nrsc5_gui.NRSC5GUI.__new__(nrsc5_gui.NRSC5GUI)
+                gui.SHOW_ALBUM = show_album
+
+                setup_cols = []
+                rendered_texts = []
+                orig_setup_col = nrsc5_gui.imgui.table_setup_column
+                orig_text_unformatted = nrsc5_gui.imgui.text_unformatted
+
+                def capture_setup_col(label, *args, **kwargs):
+                    setup_cols.append(label)
+                    return orig_setup_col(label, *args, **kwargs)
+
+                def capture_text(text, *args, **kwargs):
+                    rendered_texts.append(text)
+                    return orig_text_unformatted(text, *args, **kwargs)
+
+                with mock.patch.object(nrsc5_gui.imgui, "table_setup_column", side_effect=capture_setup_col), \
+                     mock.patch.object(nrsc5_gui.imgui, "text_unformatted", side_effect=capture_text):
+                    imgui.new_frame()
+                    imgui.set_next_window_pos(imgui.ImVec2(0, 0))
+                    imgui.set_next_window_size(imgui.ImVec2(500, 300))
+                    imgui.begin("Track History")
+                    gui._render_track_log_timeline([entry])
+                    imgui.end()
+                    imgui.render()
+
+                self.assertEqual(setup_cols, expected_cols)
+                self.assertIn("Track Title", rendered_texts)
+                self.assertIn("Track Artist", rendered_texts)
+                if show_album:
+                    self.assertIn("Track Album", rendered_texts)
+                else:
+                    self.assertNotIn("Track Album", rendered_texts)
+            finally:
+                imgui.destroy_context(ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

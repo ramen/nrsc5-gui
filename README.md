@@ -12,7 +12,7 @@ This fork replaces the original GTK/Glade interface with [Dear ImGui](https://gi
 - **Spectrogram & Waterfall (`spectrum.py`)**: Live 1.488 Msps I/Q FFT spectrum trace and 256-row rolling turbo-colormap waterfall with HD sideband markers, optional EMA smoothing, and click-to-tune snapping to the 200 kHz FM raster.
 - **Track History (`play_log.py`)**: Per-station play log with Timeline and Top Played views, station-ID metadata filtering, deduplication/rate-limiting, configurable rolling retention (`1h`–`7d`), clipboard copy, and CSV export.
 - **Audio & Event Buffering**: Pre-buffered PyAudio output (`AUDIO_PREBUFFER_FRAMES = 4`, bounded 32-frame queue) and a background LOT worker thread so disk I/O and map/image decoding do not stall `nrsc5` callbacks.
-- **UI Tweaks**: Scaled album art (including upscaling to fit the pane), toggleable toolbar popups, and configurable window opacity (`NRSC5GUI.WINDOW_OPACITY` in `nrsc5_gui.py`).
+- **UI Tweaks**: Scaled album art (including upscaling to fit the pane), toggleable toolbar popups, optional Album display (`NRSC5GUI.SHOW_ALBUM`), and configurable window opacity (`NRSC5GUI.WINDOW_OPACITY` in `nrsc5_gui.py`).
 
 ## Dependencies
 
@@ -51,7 +51,7 @@ On first run, the application creates `config.json`, `play_log.json`, `station_l
   - **Settings**: Configure RF **Gain** or **Auto** gain, crystal **PPM Error**, and **RTL Device** index (locked while playing).
   - **Bookmarks**: Sortable station list. Double-click a row to play; right-click for Play/Rename/Delete, or press `F2` to rename the selected bookmark.
   - **Maps**: Preview thumbnail for Traffic Map or Weather Radar.
-- **Track Info & Status Bar**: Displays current Title, Artist, Album, callsign, bitrate, auto gain, and average error rate.
+- **Track Info & Status Bar**: Displays current Title, Artist (and optionally Album when `NRSC5GUI.SHOW_ALBUM = True`), callsign, bitrate, auto gain, and average error rate.
 
 ### Spectrogram & Waterfall
 Open from the chart icon in the toolbar while playing (or stopped to inspect the last frame):
@@ -73,8 +73,10 @@ When tuned to stations broadcasting TTN/iHeartMedia traffic or weather radar dat
 - **Options**: Toggle **Scale Radar** (fit to window, up to 600×600), **Animate Radar** (plays back up to 12 hours of cached radar frames), and **Animation Speed** (`0.10`–`2.00` seconds per frame).
 - **Custom Base Map**: Weather overlays are composited onto a cropped region of `map.png` (OpenStreetMap zoom level 8, tiles `(35, 84)` to `(81, 110)`). You can regenerate `map.png` with `python3 build_map.py` or replace `map.png` with your own tile export; delete `map/base_map_*.png` afterward so cropped base maps are regenerated.
 
-### Window Opacity
+### Window Opacity & Album Display
 By default, `NRSC5GUI.WINDOW_OPACITY` in `nrsc5_gui.py` is set to `0.8`. Change it to `1.0` if you want fully opaque windows.
+
+By default, `NRSC5GUI.SHOW_ALBUM` in `nrsc5_gui.py` is set to `False`, hiding the Album field in Track Info and Track History. Change it to `True` to display the Album field.
 
 ## Tests
 

@@ -297,6 +297,7 @@ class NRSC5GUI:
     MAP_FILE = "map.png"
     VERSION = "2.0.0"
     WINDOW_OPACITY = 0.8  # Window opacity for all windows (0.0 = transparent, 1.0 = opaque)
+    SHOW_ALBUM = False  # Show Album field in Track Info and Track History displays
 
     log_level = 20  # decrease to 10 to enable debug logs
 
@@ -1410,7 +1411,6 @@ class NRSC5GUI:
             self.on_stream_changed()
 
     def render_album_art_tab(self):
-        imgui.separator_text("Album Art")
         avail = imgui.get_content_region_avail()
         cover_src = getattr(self, "cover_source_image", None)
         if cover_src is not None:
@@ -1739,7 +1739,11 @@ class NRSC5GUI:
             imgui.table_setup_column("Label", imgui.TableColumnFlags_.width_fixed, immapp.em_size(3.8))
             imgui.table_setup_column("Field", imgui.TableColumnFlags_.width_stretch)
 
-            for lbl, key in (("Title", "title"), ("Artist", "artist"), ("Album", "album")):
+            fields = [("Title", "title"), ("Artist", "artist")]
+            if self.SHOW_ALBUM:
+                fields.append(("Album", "album"))
+
+            for lbl, key in fields:
                 imgui.table_next_row()
                 imgui.table_next_column()
                 imgui.align_text_to_frame_padding()
@@ -2168,12 +2172,14 @@ class NRSC5GUI:
             | imgui.TableFlags_.scroll_y
             | imgui.TableFlags_.resizable
         )
-        if imgui.begin_table("track_log_timeline_tbl", 4, table_flags):
+        col_count = 4 if self.SHOW_ALBUM else 3
+        if imgui.begin_table("track_log_timeline_tbl", col_count, table_flags):
             imgui.table_setup_scroll_freeze(0, 1)
             imgui.table_setup_column("Time", imgui.TableColumnFlags_.width_fixed, immapp.em_size(4.0))
             imgui.table_setup_column("Title", imgui.TableColumnFlags_.width_stretch)
             imgui.table_setup_column("Artist", imgui.TableColumnFlags_.width_stretch)
-            imgui.table_setup_column("Album", imgui.TableColumnFlags_.width_stretch)
+            if self.SHOW_ALBUM:
+                imgui.table_setup_column("Album", imgui.TableColumnFlags_.width_stretch)
             imgui.table_headers_row()
 
             sel_flags = imgui.SelectableFlags_.span_all_columns | imgui.SelectableFlags_.allow_overlap
@@ -2191,8 +2197,9 @@ class NRSC5GUI:
                 imgui.text_unformatted(entry.title)
                 imgui.table_next_column()
                 imgui.text_unformatted(entry.artist)
-                imgui.table_next_column()
-                imgui.text_unformatted(entry.album)
+                if self.SHOW_ALBUM:
+                    imgui.table_next_column()
+                    imgui.text_unformatted(entry.album)
 
             imgui.end_table()
 
@@ -2631,9 +2638,10 @@ class NRSC5GUI:
         # Reserve space at the bottom for Track Info + Status Bar
         style = imgui.get_style()
         frame_h = imgui.get_frame_height_with_spacing()
+        track_info_rows = 3.0 if self.SHOW_ALBUM else 2.0
         bottom_h = (
             imgui.get_text_line_height_with_spacing()
-            + frame_h * 3.0
+            + frame_h * track_info_rows
             + imgui.get_text_line_height_with_spacing()
             + style.item_spacing.y * 4.0
         )
