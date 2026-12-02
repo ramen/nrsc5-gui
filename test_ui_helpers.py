@@ -744,5 +744,255 @@ class ShowAlbumDisplayTests(unittest.TestCase):
                 imgui.destroy_context(ctx)
 
 
+class TabPaddingAndMapsScalingTests(unittest.TestCase):
+    def _make_gui(self):
+        gui = nrsc5_gui.NRSC5GUI.__new__(nrsc5_gui.NRSC5GUI)
+        gui.lock = nrsc5_gui.threading.RLock()
+        gui.SHOW_ALBUM = False
+        gui.playing = False
+        gui.active_tab = 0
+        gui.gain = 0.0
+        gui.auto_gain = True
+        gui.ppm_error = 0
+        gui.rtl_device = 0
+        gui.bookmarks = []
+        gui.selected_bookmark = None
+        gui.editing_bookmark = None
+        gui.cover_texture = SimpleNamespace(texture_id=lambda: 1, width=200, height=200)
+        gui.cover_source_image = None
+        gui.map_data = {"map_mode": 0}
+        gui.map_thumb_texture = SimpleNamespace(texture_id=lambda: 2, width=600, height=600)
+        gui.map_thumb_source_image = None
+        gui.map_thumb_texture_size = None
+        return gui
+
+    def test_album_art_tab_has_consistent_padding_between_tab_bar_and_track_info(self):
+        info = {
+            "callsign": "KJZZ",
+            "slogan": "",
+            "title": "Song",
+            "artist": "Artist",
+            "album": "",
+            "bitrate": 48.0,
+            "mer": [0.0, 0.0],
+            "ber": [0.0, 0.0, 0.0, 0.0],
+            "gain": 0.0,
+        }
+        for win_w, win_h in ((944, 1004), (400, 620)):
+            ctx = imgui.create_context()
+            try:
+                io = imgui.get_io()
+                io.display_size = imgui.ImVec2(win_w, win_h)
+                io.backend_flags |= int(imgui.BackendFlags_.renderer_has_textures)
+                gui = self._make_gui()
+                style = imgui.get_style()
+
+                rects = {}
+                orig_tab_item = nrsc5_gui.imgui.begin_tab_item_simple
+                orig_image = nrsc5_gui.imgui.image
+                orig_sep_text = nrsc5_gui.imgui.separator_text
+
+                def capture_tab_item(label, *args, **kwargs):
+                    res = orig_tab_item(label, *args, **kwargs)
+                    if label == "Album Art":
+                        rects["tab_max_y"] = imgui.get_item_rect_max().y
+                    return res
+
+                def capture_image(tex_ref, size, *args, **kwargs):
+                    res = orig_image(tex_ref, size, *args, **kwargs)
+                    rects["img_min_y"] = imgui.get_item_rect_min().y
+                    rects["img_max_y"] = imgui.get_item_rect_max().y
+                    return res
+
+                def capture_sep_text(label, *args, **kwargs):
+                    res = orig_sep_text(label, *args, **kwargs)
+                    if label == "Track Info":
+                        rects["sep_min_y"] = imgui.get_item_rect_min().y
+                        rects["sep_max_y"] = imgui.get_item_rect_max().y
+                    return res
+
+                with mock.patch.object(nrsc5_gui.imgui, "begin_tab_item_simple", side_effect=capture_tab_item), \
+                     mock.patch.object(nrsc5_gui.imgui, "image", side_effect=capture_image), \
+                     mock.patch.object(nrsc5_gui.imgui, "separator_text", side_effect=capture_sep_text):
+                    for _ in range(2):
+                        imgui.new_frame()
+                        imgui.set_next_window_pos(imgui.ImVec2(0, 0))
+                        imgui.set_next_window_size(imgui.ImVec2(win_w, win_h))
+                        imgui.begin("Main")
+                        bottom_h = (
+                            imgui.get_text_line_height_with_spacing() * 2.0
+                            + imgui.get_frame_height_with_spacing() * 2.0
+                            + style.item_spacing.y * 4.0
+                        )
+                        gui.render_tabs(info, bottom_h)
+                        gui.render_track_info(info)
+                        imgui.end()
+                        imgui.render()
+
+                top_gap = rects["img_min_y"] - rects["tab_max_y"]
+                sep_mid_y = (rects["sep_min_y"] + rects["sep_max_y"]) * 0.5
+                bottom_gap_to_heading_line = sep_mid_y - rects["img_max_y"]
+                self.assertGreater(top_gap, style.item_spacing.y)
+                self.assertAlmostEqual(top_gap, bottom_gap_to_heading_line, delta=2.0)
+            finally:
+                imgui.destroy_context(ctx)
+
+    def test_maps_tab_scales_image_with_consistent_padding(self):
+        ctx = imgui.create_context()
+        try:
+            io = imgui.get_io()
+            io.backend_flags |= int(imgui.BackendFlags_.renderer_has_textures)
+            gui = self._make_gui()
+            src_img = nrsc5_gui.Image.new("RGBA", (600, 600), (20, 40, 60, 255))
+            gui.map_thumb_source_image = src_img
+            gui.map_thumb_texture = None
+
+            uploaded_sizes = []
+
+            def fake_upload(pil_img):
+                uploaded_sizes.append(pil_img.size)
+                return SimpleNamespace(texture_id=lambda: 2, width=pil_img.width, height=pil_img.height)
+
+            drawn = []
+            orig_image = nrsc5_gui.imgui.image
+            orig_radio = nrsc5_gui.imgui.radio_button
+            radio_rects = []
+
+            def capture_image(tex_ref, size, *args, **kwargs):
+                res = orig_image(tex_ref, size, *args, **kwargs)
+                drawn.append((size.x, size.y, imgui.get_item_rect_min().y, imgui.get_item_rect_max().y))
+                return res
+
+            def capture_radio(label, active):
+                res = orig_radio(label, active)
+                radio_rects.append((imgui.get_item_rect_min().y, imgui.get_item_rect_max().y))
+                return res
+
+            with mock.patch.object(nrsc5_gui, "load_texture_from_pil", side_effect=fake_upload), \
+                 mock.patch.object(nrsc5_gui.imgui, "image", side_effect=capture_image), \
+                 mock.patch.object(nrsc5_gui.imgui, "radio_button", side_effect=capture_radio), \
+                 mock.patch.object(src_img, "resize", wraps=src_img.resize) as spy_resize:
+                for win_w, win_h in ((900, 900), (280, 220)):
+                    io.display_size = imgui.ImVec2(win_w, win_h)
+                    for _ in range(2):
+                        drawn.clear()
+                        radio_rects.clear()
+                        imgui.new_frame()
+                        imgui.set_next_window_pos(imgui.ImVec2(0, 0))
+                        imgui.set_next_window_size(imgui.ImVec2(win_w, win_h))
+                        imgui.begin("Main")
+                        imgui.begin_child("tab_container", imgui.ImVec2(0.0, 0.0))
+                        if imgui.begin_tab_bar("main_tabs"):
+                            if imgui.begin_tab_item_simple("Maps"):
+                                tab_max_y = imgui.get_item_rect_max().y
+                                imgui.dummy(imgui.ImVec2(0.0, imgui.get_style().item_spacing.y))
+                                gui.render_maps_tab()
+                                imgui.end_tab_item()
+                            imgui.end_tab_bar()
+                        child_win = imgui.internal.get_current_window()
+                        imgui.end_child()
+                        imgui.end()
+                        imgui.render()
+
+                    draw_w, draw_h, img_min_y, img_max_y = drawn[-1]
+                    self.assertEqual(child_win.scroll_max.y, 0.0)
+                    self.assertAlmostEqual(draw_w, draw_h, places=1)
+                    if win_w == 900:
+                        self.assertGreater(draw_w, 600.0)
+                        top_gap = img_min_y - tab_max_y
+                        map_to_radio_gap = radio_rects[0][0] - img_max_y
+                        self.assertAlmostEqual(top_gap, map_to_radio_gap, delta=1.0)
+                    else:
+                        self.assertLess(draw_w, 200.0)
+
+                # Resized twice (900x900 upscale, 280x220 downscale) with LANCZOS and cached on steady frames
+                self.assertEqual(spy_resize.call_count, 2)
+                self.assertEqual(spy_resize.call_args[0][1], nrsc5_gui.Image.Resampling.LANCZOS)
+                self.assertEqual(len(uploaded_sizes), 2)
+        finally:
+            imgui.destroy_context(ctx)
+
+    def test_sync_dynamic_textures_loads_full_resolution_map_source(self):
+        gui = nrsc5_gui.NRSC5GUI.__new__(nrsc5_gui.NRSC5GUI)
+        gui.lock = nrsc5_gui.threading.RLock()
+        gui.playing = False
+        gui.xhdr_changed = False
+        gui.cover_texture_clear = False
+        gui.pending_cover_path = ""
+        gui.map_thumb_dirty = True
+        gui.map_thumb_texture = "stale_tex"
+        gui.map_thumb_texture_size = (200, 200)
+        gui.map_thumb_source_image = None
+        gui.viewer_dirty = False
+        gui.viewer_cache = {}
+        gui.viewer_cache_scale = True
+        gui.viewer_cache_weather_id = ""
+        gui.show_map_viewer = False
+        gui.weather_maps = []
+        gui.map_data = {
+            "map_mode": 0,
+            "weather_now": "",
+            "weather_id": "",
+            "viewer_config": {"mode": 0, "animate": False, "scale": True, "animation_speed": 0.5},
+        }
+        src_img = nrsc5_gui.Image.new("RGBA", (600, 600), (1, 2, 3, 255))
+        with mock.patch.object(nrsc5_gui, "load_pil_image", return_value=src_img) as spy_load:
+            gui.sync_dynamic_textures()
+
+        spy_load.assert_called_once_with(nrsc5_gui.os.path.join("map", "traffic_map.png"))
+        self.assertIs(gui.map_thumb_source_image, src_img)
+        self.assertIsNone(gui.map_thumb_texture)
+        self.assertIsNone(gui.map_thumb_texture_size)
+
+    def test_main_window_has_no_spurious_vertical_scrollbar(self):
+        info = {
+            "callsign": "KMXP-FM",
+            "slogan": "Mix 96.9",
+            "title": "Song",
+            "artist": "Artist",
+            "album": "Album",
+            "bitrate": 48.0,
+            "mer": [14.0, 14.0],
+            "ber": [0.0, 0.0, 0.0, 0.0],
+            "gain": 25.0,
+        }
+        for show_album in (False, True):
+            for win_w, win_h in ((400, 620), (944, 1004)):
+                ctx = imgui.create_context()
+                try:
+                    io = imgui.get_io()
+                    io.display_size = imgui.ImVec2(win_w, win_h)
+                    io.backend_flags |= int(imgui.BackendFlags_.renderer_has_textures)
+                    gui = self._make_gui()
+                    gui.SHOW_ALBUM = show_album
+                    gui.playing = True
+                    gui.bookmarked = False
+                    gui.frequency = 96.9
+                    gui.stream = 2
+                    gui.icon_weather_texture = None
+                    gui.show_map_viewer = False
+                    gui.show_track_log = False
+                    gui.show_spectrum = False
+
+                    for _ in range(2):
+                        imgui.new_frame()
+                        imgui.set_next_window_pos(imgui.ImVec2(0, 0))
+                        imgui.set_next_window_size(imgui.ImVec2(win_w, win_h))
+                        imgui.begin("Main")
+                        gui.render_toolbar()
+                        gui.render_tuning_bar()
+                        bottom_h = gui._compute_bottom_bar_height()
+                        gui.render_tabs(info, bottom_h)
+                        gui.render_track_info(info)
+                        gui.render_status_bar(info)
+                        main_win = imgui.internal.get_current_window()
+                        imgui.end()
+                        imgui.render()
+
+                    self.assertEqual(main_win.scroll_max.y, 0.0)
+                finally:
+                    imgui.destroy_context(ctx)
+
+
 if __name__ == "__main__":
     unittest.main()

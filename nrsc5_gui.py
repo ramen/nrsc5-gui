@@ -410,6 +410,8 @@ class NRSC5GUI:
         self.cover_texture_clear = False
         self.pending_cover_path = ""
         self.map_thumb_texture = None
+        self.map_thumb_source_image = None
+        self.map_thumb_texture_size = None
         self.map_thumb_dirty = True
         self.viewer_texture = None
         self.viewer_dirty = True
@@ -1183,10 +1185,10 @@ class NRSC5GUI:
                 self.cover_texture_size = None
 
         if map_thumb_dirty:
-            if map_mode == 0:
-                self.map_thumb_texture = load_texture_from_file(os.path.join("map", "traffic_map.png"), (200, 200))
-            else:
-                self.map_thumb_texture = load_texture_from_file(weather_now, (200, 200))
+            thumb_path = os.path.join("map", "traffic_map.png") if map_mode == 0 else weather_now
+            self.map_thumb_source_image = load_pil_image(thumb_path)
+            self.map_thumb_texture = None
+            self.map_thumb_texture_size = None
 
         # Invalidate radar frame cache if scale or station area changed
         if self.viewer_cache_scale != viewer_cfg["scale"] or self.viewer_cache_weather_id != weather_id:
@@ -1410,41 +1412,53 @@ class NRSC5GUI:
             self.stream = new_stream
             self.on_stream_changed()
 
-    def render_album_art_tab(self):
-        avail = imgui.get_content_region_avail()
-        cover_src = getattr(self, "cover_source_image", None)
-        if cover_src is not None:
-            tex_w, tex_h = float(cover_src.width), float(cover_src.height)
-            draw_w, draw_h = compute_fit_size(tex_w, tex_h, avail.x, avail.y, allow_upscale=True)
+    def _render_scaled_image(self, src_attr, tex_attr, size_attr, max_w, max_h, empty_msg):
+        cur = imgui.get_cursor_pos()
+        src_img = getattr(self, src_attr, None)
+        tex = getattr(self, tex_attr, None)
+        if src_img is not None:
+            tex_w, tex_h = float(src_img.width), float(src_img.height)
+            draw_w, draw_h = compute_fit_size(tex_w, tex_h, max_w, max_h, allow_upscale=True)
             io = imgui.get_io()
             fb_x = max(1.0, float(io.display_framebuffer_scale.x))
             fb_y = max(1.0, float(io.display_framebuffer_scale.y))
             target_px = (max(1, int(round(draw_w * fb_x))), max(1, int(round(draw_h * fb_y))))
-            if self.cover_texture is None or getattr(self, "cover_texture_size", None) != target_px:
-                img = cover_src if target_px == cover_src.size else cover_src.resize(target_px, Image.Resampling.LANCZOS)
-                tex = load_texture_from_pil(img)
-                if tex is not None:
-                    self.cover_texture = tex
-                    self.cover_texture_size = target_px
-        elif self.cover_texture is not None:
-            tex_w = float(getattr(self.cover_texture, "width", 0) or 0)
-            tex_h = float(getattr(self.cover_texture, "height", 0) or 0)
+            if tex is None or getattr(self, size_attr, None) != target_px:
+                img = src_img if target_px == src_img.size else src_img.resize(target_px, Image.Resampling.LANCZOS)
+                new_tex = load_texture_from_pil(img)
+                if new_tex is not None:
+                    setattr(self, tex_attr, new_tex)
+                    setattr(self, size_attr, target_px)
+                    tex = new_tex
+        elif tex is not None:
+            tex_w = float(getattr(tex, "width", 0) or 0)
+            tex_h = float(getattr(tex, "height", 0) or 0)
             if tex_w <= 0.0 or tex_h <= 0.0:
                 tex_w, tex_h = 1.0, 1.0
-            draw_w, draw_h = compute_fit_size(tex_w, tex_h, avail.x, avail.y, allow_upscale=True)
+            draw_w, draw_h = compute_fit_size(tex_w, tex_h, max_w, max_h, allow_upscale=True)
 
-        if self.cover_texture is not None:
-            cur = imgui.get_cursor_pos()
-            offset_x = max(0.0, (avail.x - draw_w) * 0.5)
-            offset_y = max(0.0, (avail.y - draw_h) * 0.5)
+        if tex is not None:
+            offset_x = max(0.0, (max_w - draw_w) * 0.5)
+            offset_y = max(0.0, (max_h - draw_h) * 0.5)
             imgui.set_cursor_pos(imgui.ImVec2(cur.x + offset_x, cur.y + offset_y))
-            imgui.image(imgui.ImTextureRef(self.cover_texture.texture_id()), imgui.ImVec2(draw_w, draw_h))
+            imgui.image(imgui.ImTextureRef(tex.texture_id()), imgui.ImVec2(draw_w, draw_h))
         else:
-            msg = "No Album Art"
-            sz = imgui.calc_text_size(msg)
-            cur = imgui.get_cursor_pos()
-            imgui.set_cursor_pos(imgui.ImVec2(cur.x + max(0.0, (avail.x - sz.x) * 0.5), cur.y + max(0.0, (avail.y - sz.y) * 0.5)))
-            imgui.text_disabled(msg)
+            sz = imgui.calc_text_size(empty_msg)
+            imgui.set_cursor_pos(
+                imgui.ImVec2(cur.x + max(0.0, (max_w - sz.x) * 0.5), cur.y + max(0.0, (max_h - sz.y) * 0.5))
+            )
+            imgui.text_disabled(empty_msg)
+
+    def render_album_art_tab(self):
+        avail = imgui.get_content_region_avail()
+        self._render_scaled_image(
+            "cover_source_image",
+            "cover_texture",
+            "cover_texture_size",
+            avail.x,
+            avail.y,
+            "No Album Art",
+        )
 
     def render_info_tab(self, info):
         ber = [info["ber"][i] * 100.0 for i in range(4)]
@@ -1696,34 +1710,36 @@ class NRSC5GUI:
             map_mode = self.map_data["map_mode"]
 
         avail = imgui.get_content_region_avail()
-        radio_h = imgui.get_frame_height_with_spacing() + 6.0
-        img_avail_h = max(120.0, avail.y - radio_h)
-        side = min(200.0, avail.x - 12.0, img_avail_h - 8.0)
-        side = max(120.0, side)
+        style = imgui.get_style()
+        frame_h = imgui.get_frame_height()
+        radio_gap = style.item_spacing.y * 3.0
+        img_avail_h = max(1.0, avail.y - frame_h - radio_gap)
 
         cur = imgui.get_cursor_pos()
-        offset_x = max(0.0, (avail.x - side) * 0.5)
-        offset_y = max(0.0, (img_avail_h - side) * 0.5)
-        imgui.set_cursor_pos(imgui.ImVec2(cur.x + offset_x, cur.y + offset_y))
+        self._render_scaled_image(
+            "map_thumb_source_image",
+            "map_thumb_texture",
+            "map_thumb_texture_size",
+            avail.x,
+            img_avail_h,
+            "No Map Image",
+        )
 
-        if self.map_thumb_texture is not None:
-            imgui.image(imgui.ImTextureRef(self.map_thumb_texture.texture_id()), imgui.ImVec2(side, side))
-        else:
-            imgui.begin_child("missing_thumb", imgui.ImVec2(side, side), imgui.ChildFlags_.borders)
-            msg = "No Map Image"
-            sz = imgui.calc_text_size(msg)
-            imgui.set_cursor_pos(imgui.ImVec2((side - sz.x) * 0.5, (side - sz.y) * 0.5))
-            imgui.text_disabled(msg)
-            imgui.end_child()
-
-        imgui.set_cursor_pos(imgui.ImVec2(cur.x, cur.y + img_avail_h))
-        row_w = immapp.em_size(15.5)
+        imgui.set_cursor_pos(imgui.ImVec2(cur.x, cur.y + max(0.0, avail.y - frame_h)))
+        radio_spacing = 16.0
+        row_w = (
+            frame_h * 2.0
+            + style.item_inner_spacing.x * 2.0
+            + imgui.calc_text_size("Traffic Map").x
+            + imgui.calc_text_size("Weather Radar").x
+            + radio_spacing
+        )
         imgui.set_cursor_pos_x(cur.x + max(0.0, (avail.x - row_w) * 0.5))
         if imgui.radio_button("Traffic Map", map_mode == 0):
             with self.lock:
                 self.map_data["map_mode"] = 0
                 self.map_thumb_dirty = True
-        imgui.same_line(spacing=16.0)
+        imgui.same_line(spacing=radio_spacing)
         if imgui.radio_button("Weather Radar", map_mode == 1):
             with self.lock:
                 self.map_data["map_mode"] = 1
@@ -2583,6 +2599,53 @@ class NRSC5GUI:
                 imgui.close_current_popup()
             imgui.end_popup()
 
+    def render_tabs(self, info, bottom_h=0.0):
+        style = imgui.get_style()
+        tab_pad = style.item_spacing.y
+        imgui.begin_child("tab_container", imgui.ImVec2(0.0, -bottom_h))
+        if imgui.begin_tab_bar("main_tabs"):
+            if imgui.begin_tab_item_simple("Album Art"):
+                self.active_tab = 0
+                imgui.dummy(imgui.ImVec2(0.0, tab_pad))
+                self.render_album_art_tab()
+                imgui.end_tab_item()
+            if imgui.begin_tab_item_simple("Info"):
+                self.active_tab = 1
+                imgui.dummy(imgui.ImVec2(0.0, tab_pad))
+                self.render_info_tab(info)
+                imgui.end_tab_item()
+            if imgui.begin_tab_item_simple("Settings"):
+                self.active_tab = 2
+                imgui.dummy(imgui.ImVec2(0.0, tab_pad))
+                self.render_settings_tab(info)
+                imgui.end_tab_item()
+            if imgui.begin_tab_item_simple("Bookmarks"):
+                self.active_tab = 3
+                imgui.dummy(imgui.ImVec2(0.0, tab_pad))
+                self.render_bookmarks_tab()
+                imgui.end_tab_item()
+            if imgui.begin_tab_item_simple("Maps"):
+                self.active_tab = 4
+                imgui.dummy(imgui.ImVec2(0.0, tab_pad))
+                self.render_maps_tab()
+                imgui.end_tab_item()
+            imgui.end_tab_bar()
+        imgui.end_child()
+
+    def _compute_bottom_bar_height(self):
+        style = imgui.get_style()
+        row_h = imgui.get_frame_height() + style.cell_padding.y * 2.0
+        status_h = imgui.get_text_line_height() + style.cell_padding.y * 2.0
+        sep_text_h = imgui.get_text_line_height() + style.separator_text_padding.y * 2.0
+        track_info_rows = 3.0 if self.SHOW_ALBUM else 2.0
+        return (
+            sep_text_h
+            + row_h * track_info_rows
+            + 1.0
+            + status_h
+            + style.item_spacing.y * 4.0
+        )
+
     def show_gui(self):
         self.ensure_static_textures()
         self.sync_dynamic_textures()
@@ -2632,40 +2695,9 @@ class NRSC5GUI:
         self.render_tuning_bar()
 
         # Reserve space at the bottom for Track Info + Status Bar
-        style = imgui.get_style()
-        frame_h = imgui.get_frame_height_with_spacing()
-        track_info_rows = 3.0 if self.SHOW_ALBUM else 2.0
-        bottom_h = (
-            imgui.get_text_line_height_with_spacing()
-            + frame_h * track_info_rows
-            + imgui.get_text_line_height_with_spacing()
-            + style.item_spacing.y * 4.0
-        )
+        bottom_h = self._compute_bottom_bar_height()
 
-        imgui.begin_child("tab_container", imgui.ImVec2(0.0, -bottom_h))
-        if imgui.begin_tab_bar("main_tabs"):
-            if imgui.begin_tab_item_simple("Album Art"):
-                self.active_tab = 0
-                self.render_album_art_tab()
-                imgui.end_tab_item()
-            if imgui.begin_tab_item_simple("Info"):
-                self.active_tab = 1
-                self.render_info_tab(info)
-                imgui.end_tab_item()
-            if imgui.begin_tab_item_simple("Settings"):
-                self.active_tab = 2
-                self.render_settings_tab(info)
-                imgui.end_tab_item()
-            if imgui.begin_tab_item_simple("Bookmarks"):
-                self.active_tab = 3
-                self.render_bookmarks_tab()
-                imgui.end_tab_item()
-            if imgui.begin_tab_item_simple("Maps"):
-                self.active_tab = 4
-                self.render_maps_tab()
-                imgui.end_tab_item()
-            imgui.end_tab_bar()
-        imgui.end_child()
+        self.render_tabs(info, bottom_h)
 
         self.render_track_info(info)
         self.render_status_bar(info)
@@ -2709,6 +2741,8 @@ class NRSC5GUI:
         self.cover_source_image = None
         self.cover_texture_size = None
         self.map_thumb_texture = None
+        self.map_thumb_source_image = None
+        self.map_thumb_texture_size = None
         self.viewer_texture = None
         self.viewer_cache.clear()
         self.icon_weather_texture = None

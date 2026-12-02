@@ -50,7 +50,7 @@ On first run, the application creates `config.json`, `play_log.json`, `station_l
   - **Info**: Shows station callsign, slogan, audio bitrate, lower/upper MER (dB), and current/avg/min/max BER (%).
   - **Settings**: Configure RF **Gain** or **Auto** gain, crystal **PPM Error**, and **RTL Device** index (locked while playing).
   - **Bookmarks**: Sortable station list. Double-click a row to play; right-click for Play/Rename/Delete, or press `F2` to rename the selected bookmark.
-  - **Maps**: Preview thumbnail for Traffic Map or Weather Radar.
+  - **Maps**: Displays and scales the Traffic Map or Weather Radar.
 - **Track Info & Status Bar**: Displays current Title, Artist (and optionally Album when `NRSC5GUI.SHOW_ALBUM = True`), callsign, bitrate, auto gain, and average error rate.
 
 ### Spectrogram & Waterfall
