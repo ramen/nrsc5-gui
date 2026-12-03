@@ -6,6 +6,8 @@ This fork replaces the original GTK/Glade interface with [Dear ImGui](https://gi
 
 > **Note:** This is a personal fork tailored to my own setup and preferences. You are welcome to use or modify it, **but it is provided as-is with no support promised.**
 
+![nrsc5-gui](screenshots/nrsc5_gui.png)
+
 ## What Changed From Upstream
 
 - **Dear ImGui UI (`imgui-bundle`)**: Dropped GTK and `.glade` layouts in favor of a self-contained GPU-rendered ImGui interface with multi-viewport popup windows, Font Awesome 6 icons, and tiling-window-manager-friendly popup/tooltip behavior.
